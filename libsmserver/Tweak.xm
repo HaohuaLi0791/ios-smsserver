@@ -792,9 +792,9 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 - (NSDictionary *)sendText:(id)vals {
 	NSString *address = SMSStringArg(vals, @"address");
 	NSString *body = SMSStringArg(vals, @"body") ?: @"";
-    NSString *reply = SMSStringArg(vals, @"reply_to_guid");
-    if (reply.length && (![[NSUUID alloc] initWithUUIDString:reply] || ![address hasPrefix:@"chat"] || [address containsString:@"@"]))
-        return SMSSendResult(NO, @"invalid_reply", nil, nil);
+	NSString *reply = SMSStringArg(vals, @"reply_to_guid");
+	if (reply.length && (![[NSUUID alloc] initWithUUIDString:reply] || ![address hasPrefix:@"chat"] || [address containsString:@"@"]))
+		return SMSSendResult(NO, @"invalid_reply", nil, nil);
 	NSString *subject = SMSStringArg(vals, @"subject") ?: @"";
 	NSString *from = [SMSStringArg(vals, @"from") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	id rawAttachments = [vals isKindOfClass:[NSDictionary class]] ? vals[@"attachment"] : nil;
