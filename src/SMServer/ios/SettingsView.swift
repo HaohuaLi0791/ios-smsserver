@@ -239,7 +239,7 @@ struct SettingsView: View {
 		} header: {
 			Text("Remote connection")
 		} footer: {
-			Text("Choose a group on this device. Remote access requires trusted TLS. Private chats and SMS are never forwarded. Restart the server after changing its address.")
+			Text("Choose groups on this device. Remote access requires trusted TLS. Private chats and SMS are never forwarded. Restart the server after changing its address.")
 		}
 	}
 
@@ -483,19 +483,31 @@ struct SettingsView: View {
 }
 
 private struct RemoteGroupPicker: View {
-    @AppStorage("remoteAllowedGroupV2") private var chosen = ""
+    @AppStorage("remoteAllowedGroupsV3") private var raw = ""
     @State private var labels = [String:String]()
     @State private var loading = false
+    private var chosen: Set<String> { RemoteGroup.selection(raw) }
+    private func selection(for id: String) -> Binding<Bool> {
+        Binding(get: { chosen.contains(id) }, set: { enabled in
+            var next = chosen
+            if enabled {
+                guard RemoteGroup.validID(id), next.count < RemoteGroup.maxGroups else { return }
+                next.insert(id)
+            } else {
+                next.remove(id)
+            }
+            raw = next.sorted().joined(separator: ",")
+        })
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Picker("Allowed iMessage group", selection: $chosen) {
-                Text("None · Block all").tag("")
-                if !chosen.isEmpty && labels[chosen] == nil {
-                    Text("Saved group · " + String(chosen.suffix(6))).tag(chosen)
-                }
-                ForEach(labels.keys.sorted(), id: \.self) { id in
-                    Text((labels[id] ?? "Group") + " · " + String(id.suffix(6))).tag(id)
-                }
+            Text("Allowed iMessage groups (\(chosen.count)/\(RemoteGroup.maxGroups))")
+            ForEach(chosen.union(labels.keys).sorted(), id: \.self) { id in
+                Toggle((labels[id] ?? "Saved group") + " · " + String(id.suffix(6)), isOn: selection(for: id))
+                    .disabled(!chosen.contains(id) && chosen.count >= RemoteGroup.maxGroups)
+            }
+            if !chosen.isEmpty {
+                Button("Block all groups", role: .destructive) { raw = "" }
             }
             Button(loading ? "Loading…" : "Load recent groups on this device") {
                 loading = true

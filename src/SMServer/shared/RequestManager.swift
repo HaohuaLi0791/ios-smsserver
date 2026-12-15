@@ -5,9 +5,16 @@ enum RemoteGroup {
     static func validID(_ s: String) -> Bool {
         s.range(of: #"^chat[0-9]{16,20}$"#, options: .regularExpression) != nil
     }
-    static var selected: String? {
-        guard let id = UserDefaults.standard.string(forKey: "remoteAllowedGroupV2"), validID(id) else { return nil }
-        return id
+    // No automatic migration or discovery. The user selects every group locally.
+    static let maxGroups = 20
+    static func selection(_ raw: String) -> Set<String> {
+        let entries = raw.split(separator: ",").map(String.init)
+        guard entries.count <= maxGroups, entries.allSatisfy({ validID($0) }) else { return [] }
+        return Set(entries)
+    }
+    static func allowed(_ id: String) -> Bool {
+        let raw = UserDefaults.standard.string(forKey: "remoteAllowedGroupsV3") ?? ""
+        return validID(id) && selection(raw).contains(id)
     }
     static func message(_ m: [String:Any], inGroup group: String) -> [String:Any]? {
         guard m["chat_identifier"] as? String == group, m["is_group"] as? Bool == true,
@@ -64,14 +71,24 @@ class RequestManager {
         guard let id = req.id, !id.isEmpty, id.count <= 80, let p = req.data as? [String:Any],
               settings.run_remote, settings.remote_secure else { return }
         if req.command == .Ping { handlePing(req); return }
-        guard let group = RemoteGroup.selected else { return }
+        let target: String?
+        switch req.command {
+        case .GetName: target = p["conversation"] as? String
+        case .GetMessages: target = p["messages"] as? String
+        case .SendMessage: target = p["chat"] as? String
+        case .AttachmentData:
+            guard let ref = p["message_id"] as? String else { return }
+            target = pendingRemote[ref]?.group
+        default: return
+        }
+        guard let group = target, RemoteGroup.allowed(group) else { return }
         switch req.command {
         case .GetName:
             guard p["conversation"] as? String == group else { return }
             let details = chat_delegate.getChatDetails(group, include_pinned: false)
             guard details["chat_identifier"] as? String == group, details["is_group"] as? Bool == true,
                   let members = details["members"] as? [[String:String]], !members.isEmpty,
-                  group == RemoteGroup.selected else { return }
+                  RemoteGroup.allowed(group) else { return }
             let ids = members.map { ["chat_identifier":$0["chat_identifier"] ?? ""] }
             sendRequestResponse(req, data:["chat_identifier":group,"is_group":true,"members":ids,"group_protocol":2] as [String:Any])
         case .GetMessages:
@@ -82,7 +99,7 @@ class RequestManager {
                 guard row["is_from_me"] as? Bool == true else { return nil }
                 return RemoteGroup.message(ServerDelegate.decorateMessage(row, chat:group), inGroup:group)
             }
-            if group == RemoteGroup.selected { sendRequestResponse(req,data:echoes) }
+            if RemoteGroup.allowed(group) { sendRequestResponse(req,data:echoes) }
         case .SendMessage:
             submitted = submitted.filter { Date().timeIntervalSince($0.value)<600 }
             guard submitted[id] == nil, submitted.count < 500, p["chat"] as? String == group,
@@ -102,11 +119,12 @@ class RequestManager {
                 guard UUID(uuidString:target) != nil else { return }
                 params["reply_to_guid"] = target
             }
+            guard RemoteGroup.allowed(group) else { return }
             let outcome = ServerDelegate.sendText(params:params,new_files:[])
             // These explicit failures occur before dispatch. Never retry an uncertain send.
             if params["reply_to_guid"] != nil,
                ["thread_unavailable","thread_failed"].contains(outcome.reason ?? ""),
-               group == RemoteGroup.selected, let fallback = p["fallback_text"] as? String,
+               RemoteGroup.allowed(group), let fallback = p["fallback_text"] as? String,
                !fallback.isEmpty, fallback.utf16.count <= 3800 {
                 _ = ServerDelegate.sendText(params:["chat":group,"text":fallback],new_files:[])
             }
@@ -122,7 +140,7 @@ class RequestManager {
                 defer { try? FileManager.default.removeItem(at:dir) }
                 let file = dir.appendingPathComponent(job.name)
                 try data.write(to:file,options:.atomic)
-                guard group == RemoteGroup.selected else { return }
+                guard RemoteGroup.allowed(group) else { return }
                 _ = ServerDelegate.sendText(params:["chat":group,"text":job.text],new_files:[file.path])
             } catch { return }
         default: return
