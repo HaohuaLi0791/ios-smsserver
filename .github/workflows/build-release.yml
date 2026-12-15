@@ -1,10 +1,20 @@
 name: Build iOS 15 rootless packages
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        description: Standard GitHub-hosted macOS image
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15
+          - macos-15-intel
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
