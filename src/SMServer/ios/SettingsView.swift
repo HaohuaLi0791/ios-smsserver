@@ -484,6 +484,14 @@ struct SettingsView: View {
 
 private struct RemoteGroupPicker: View {
     @AppStorage("remoteAllowedGroupsV3") private var raw = ""
+    @AppStorage("remoteMediaGroupsV4") private var media = ""
+    private func mediaSelection(_ id: String) -> Binding<Bool> {
+        Binding(get: { chosen.contains(id) && RemoteGroup.selection(media).contains(id) }, set: { enabled in
+            var next = RemoteGroup.selection(media).intersection(chosen)
+            if enabled && chosen.contains(id) { next.insert(id) } else { next.remove(id) }
+            media = next.sorted().joined(separator: ",")
+        })
+    }
     @State private var labels = [String:String]()
     @State private var loading = false
     private var chosen: Set<String> { RemoteGroup.selection(raw) }
@@ -496,6 +504,7 @@ private struct RemoteGroupPicker: View {
             } else {
                 next.remove(id)
             }
+            media = RemoteGroup.selection(media).intersection(next).sorted().joined(separator: ",")
             raw = next.sorted().joined(separator: ",")
         })
     }
@@ -505,9 +514,13 @@ private struct RemoteGroupPicker: View {
             ForEach(chosen.union(labels.keys).sorted(), id: \.self) { id in
                 Toggle((labels[id] ?? "Saved group") + " · " + String(id.suffix(6)), isOn: selection(for: id))
                     .disabled(!chosen.contains(id) && chosen.count >= RemoteGroup.maxGroups)
+                if chosen.contains(id) {
+                    Toggle("Share new photos, stickers and audio with remote server", isOn: mediaSelection(id))
+                        .font(.footnote)
+                }
             }
             if !chosen.isEmpty {
-                Button("Block all groups", role: .destructive) { raw = "" }
+                Button("Block all groups", role: .destructive) { media = ""; raw = "" }
             }
             Button(loading ? "Loading…" : "Load recent groups on this device") {
                 loading = true

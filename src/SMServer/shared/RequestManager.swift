@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 // Remote operations are scoped locally, independent of what a relay requests.
 enum RemoteGroup {
@@ -43,6 +44,120 @@ enum RemoteGroup {
     }
 }
 
+
+// No remote path or history lookup. The local user opts in separately for
+// each group. Only a new, eligible inbound message can create a one-use offer.
+enum RemoteMedia {
+    private struct Offer {
+        let group, guid, kind, path: String
+        let created = Date()
+    }
+    private static var offers = [String:Offer]()
+    private static let lock = NSLock()
+    private static let work = DispatchQueue(label: "remote.media.encoder")
+    private static var active = 0
+    private static var session = UUID()
+    static func reset() {
+        lock.lock(); defer { lock.unlock() }
+        offers.removeAll()
+        session = UUID()
+    }
+    private static func enabled(_ group: String) -> Bool {
+        let raw = UserDefaults.standard.string(forKey:"remoteMediaGroupsV4") ?? ""
+        return RemoteGroup.allowed(group) && RemoteGroup.selection(raw).contains(group)
+    }
+    static func outgoing(_ m: [String:Any], group: String) -> [String:Any]? {
+        if let text = RemoteGroup.message(m, inGroup:group) { return text }
+        guard enabled(group), m["is_from_me"] as? Bool == false,
+              let files = m["attachments"] as? [[String:Any]], files.count == 1,
+              let path = files[0]["filename"] as? String, path.hasPrefix("Attachments/"),
+              path.utf8.count < 512, !path.contains(".."), !path.contains("\\"),
+              let guid = m["guid"] as? String, let actor = m["id"] as? String, !actor.isEmpty,
+              (m["date_edited"] as? Int ?? 0) == 0, (m["date_retracted"] as? Int ?? 0) == 0 else { return nil }
+        let mime = (files[0]["mime_type"] as? String ?? "").lowercased()
+        let sticker = files[0]["is_sticker"] as? String == "1"
+        let ext = (path as NSString).pathExtension.lowercased()
+        let kind: String
+        if ["jpg","jpeg","png","heic","heif","gif","webp"].contains(ext) && (mime.isEmpty || mime.hasPrefix("image/")) {
+            kind = sticker || ext == "gif" ? "sticker" : "image"
+        } else if !sticker && ["caf","m4a","wav","aac","amr"].contains(ext) &&
+                    (mime.isEmpty || mime.hasPrefix("audio/") || mime == "application/octet-stream") {
+            kind = "audio"
+        } else { return nil }
+        let association = m["associated_message_type"] as? Int ?? 0
+        guard association == 0 || (sticker && association == 1000),
+              sticker || (m["balloon_bundle_id"] as? String ?? "").isEmpty else { return nil }
+        var clean = m
+        clean.removeValue(forKey:"attachments")
+        clean.removeValue(forKey:"balloon_bundle_id")
+        clean["cache_has_attachments"] = false
+        clean["associated_message_type"] = 0
+        let caption = (m["text"] as? String ?? "").replacingOccurrences(of:"\u{fffc}", with:"")
+        clean["text"] = caption.isEmpty ? " " : caption
+        guard var result = RemoteGroup.message(clean, inGroup:group) else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        offers = offers.filter { Date().timeIntervalSince($0.value.created) < 100 }
+        guard offers.count < 40 else { return nil }
+        let ref = UUID().uuidString
+        offers[ref] = Offer(group:group,guid:guid,kind:kind,path:path)
+        result["text"] = caption
+        result["media_offer"] = ["kind":kind, "ref":ref]
+        return result
+    }
+    private static func encode(_ item: Offer) -> Data? {
+        let base = URL(fileURLWithPath:Const.attachment_address_prefix, isDirectory:true)
+        let root = base.appendingPathComponent("Attachments").resolvingSymlinksInPath().path + "/"
+        let file = base.appendingPathComponent(item.path).standardizedFileURL.resolvingSymlinksInPath()
+        guard file.path.hasPrefix(root),
+              let values = try? file.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]),
+              values.isRegularFile == true, let size = values.fileSize, size > 0,
+              size <= (item.kind == "audio" ? 2000000 : 16000000),
+              let raw = try? Data(contentsOf:file), raw.count == size else { return nil }
+        if item.kind == "audio" { return raw }
+        guard let src = CGImageSourceCreateWithData(raw as CFData, nil) else { return nil }
+        let opts: [CFString:Any] = [kCGImageSourceCreateThumbnailFromImageAlways:true,
+            kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:1536]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src,0,opts as CFDictionary) else { return nil }
+        let output = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(output,"public.jpeg" as CFString,1,nil) else { return nil }
+        CGImageDestinationAddImage(dst,cg,[kCGImageDestinationLossyCompressionQuality:0.82] as CFDictionary)
+        guard CGImageDestinationFinalize(dst), output.length <= 2000000 else { return nil }
+        return output as Data
+    }
+    static func fetch(_ req: SocketMessage, group: String, params: [String:Any]) {
+        guard enabled(group), let ref = params["ref"] as? String, let guid = params["guid"] as? String else { return }
+        lock.lock()
+        guard let item = offers[ref], item.group == group, item.guid == guid,
+              Date().timeIntervalSince(item.created) < 100, active < 6 else { lock.unlock(); return }
+        offers.removeValue(forKey:ref)
+        active += 1
+        let epoch = session
+        lock.unlock()
+        work.async {
+            defer { lock.lock(); active -= 1; lock.unlock() }
+            var result: Data?
+            for _ in 0..<4 {
+                if !enabled(group) { return }
+                if let bytes = encode(item) { result = bytes; break }
+                Thread.sleep(forTimeInterval:0.4)
+            }
+            let bytes = result ?? Data()
+            DispatchQueue.main.async {
+                lock.lock(); let current = session == epoch; lock.unlock()
+                guard current, enabled(group), Date().timeIntervalSince(item.created) < 100 else { return }
+                let block = 96000
+                let count = max(1,(bytes.count+block-1)/block)
+                for i in 0..<count {
+                    let piece = bytes.subdata(in:(i*block)..<min(bytes.count,(i+1)*block))
+                    let data: [String:Any] = ["chat_identifier":group,"ref":ref,"guid":guid,"kind":item.kind,
+                        "index":i,"count":count,"bytes":piece.base64EncodedString()]
+                    RequestManager.sharedManager.sendRequestResponse(req,data:data)
+                }
+            }
+        }
+    }
+}
+
 class RequestManager {
 	var pending_sends: [String: SendMessageRequest] = [String: SendMessageRequest]()
 	let settings = Settings.shared()
@@ -66,14 +181,14 @@ class RequestManager {
     }
     private var pendingRemote = [String:PendingPhoto]()
     private var submitted = [String:Date]()
-    func resetRemote() { pendingRemote.removeAll() }
+    func resetRemote() { pendingRemote.removeAll(); RemoteMedia.reset() }
     private func handleGroupRequest(_ req: SocketMessage) {
         guard let id = req.id, !id.isEmpty, id.count <= 80, let p = req.data as? [String:Any],
               settings.run_remote, settings.remote_secure else { return }
         if req.command == .Ping { handlePing(req); return }
         let target: String?
         switch req.command {
-        case .GetName: target = p["conversation"] as? String
+        case .GetName, .GetAttachment: target = p["conversation"] as? String
         case .GetMessages: target = p["messages"] as? String
         case .SendMessage: target = p["chat"] as? String
         case .AttachmentData:
@@ -83,6 +198,8 @@ class RequestManager {
         }
         guard let group = target, RemoteGroup.allowed(group) else { return }
         switch req.command {
+        case .GetAttachment:
+            RemoteMedia.fetch(req,group:group,params:p)
         case .GetName:
             guard p["conversation"] as? String == group else { return }
             let details = chat_delegate.getChatDetails(group, include_pinned: false)

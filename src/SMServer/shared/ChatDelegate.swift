@@ -877,7 +877,10 @@ final class ChatDelegate {
 		var db = createConnection()
 		if db == nil { return [[String:String]]() }
 
-		var files = selectFromSql(db: db, columns: ["filename", "mime_type"], table: "attachment", condition: "WHERE ROWID in (SELECT attachment_id from message_attachment_join WHERE message_id is ?)", args: [Int(mid) ?? 0])
+		var fields = ["filename", "mime_type"]
+        let metadata = selectFromSql(db: db, columns:["name"], table:"pragma_table_info('attachment')", condition:"WHERE name = 'is_sticker'")
+        if !metadata.isEmpty { fields.append("is_sticker") }
+        var files = selectFromSql(db: db, columns: fields, table: "attachment", condition: "WHERE ROWID in (SELECT attachment_id from message_attachment_join WHERE message_id is ?)", args: [Int(mid) ?? 0])
 
 		for i in 0..<files.count {
 			files[i]["filename"] = String(files[i]["filename"]?.dropFirst(Const.attachment_address_prefix.count - Const.user_home_url.count + 2) ?? "")

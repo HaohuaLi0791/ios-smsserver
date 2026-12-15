@@ -182,7 +182,7 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
     func sendTyping(_ chat: String, typing: Bool) {}
 
     func sendNewMessage(_ msg: [String:Any]) {
-		guard let group = msg["chat_identifier"] as? String, RemoteGroup.allowed(group), let safe = RemoteGroup.message(msg, inGroup:group) else { return }
+		guard let group = msg["chat_identifier"] as? String, RemoteGroup.allowed(group), let safe = RemoteMedia.outgoing(msg, group:group) else { return }
         let new_msg = SocketMessage.newMessage(safe)
 		self.sendData(data: new_msg.json())
 	}
