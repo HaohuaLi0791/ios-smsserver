@@ -29,7 +29,24 @@ jobs:
             sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
           fi
           xcodebuild -version
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            # Legacy Homebrew symlinks on hosted Intel images block openssl@3.
+            prefix="$(brew --prefix)"
+            if [[ -d "$prefix/Cellar/openssl@1.1" ]]; then
+              brew unlink openssl@1.1 || echo "Checking for stale links"
+            fi
+            for tool in openssl c_rehash; do
+              link="$prefix/bin/$tool"
+              if [[ -L "$link" && "$(readlink "$link")" == *"/openssl@1.1/"* ]]; then
+                mv "$link" "$RUNNER_TEMP/$tool.legacy"
+              fi
+            done
+          fi
           command -v ldid || brew install ldid
+          export PATH="$(brew --prefix openssl@3)/bin:$PATH"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          openssl version | grep '^OpenSSL 3\.'
+          command -v ldid
           command -v pod || brew install cocoapods
           git init -q "$HOME/theos"
           git -C "$HOME/theos" fetch -q --depth=1 https://github.com/theos/theos.git cdc3404953920f96877a4701ed083f64616d7d4c
