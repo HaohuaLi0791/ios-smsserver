@@ -207,6 +207,13 @@ struct SettingsView: View {
 
 	private var remoteSection: some View {
 		Section {
+			Button {
+				if let url = URL(string: UIApplication.openSettingsURLString) {
+					UIApplication.shared.open(url, options: [:], completionHandler: nil)
+				}
+			} label: {
+				Label("Open iOS Settings for SMServer", systemImage: "gearshape")
+			}
 			Toggle(isOn: boolSetting(\.run_remote, key: "run_remote")) {
 				Label("Enable remote connection", systemImage: "antenna.radiowaves.left.and.right")
 			}

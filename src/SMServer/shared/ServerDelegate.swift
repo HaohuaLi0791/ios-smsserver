@@ -422,21 +422,21 @@ class ServerDelegate {
 
 		if starscream.registerAndConnect() {
 			last_remote_error = nil
-			Const.log("event=remote.connect.started addr=\(settings.remote_addr) attempt=\(attempt)")
+			Const.log("event=remote.connect.started attempt=\(attempt)")
 			return
 		}
 
-		let message = "Unable to connect to the remote server at \(settings.remote_addr). The local server keeps running; check the remote settings."
+		let message = starscream.registrationIssue ?? "Remote connection failed. The local server keeps running."
 		last_remote_error = message
 		starscream.setSocketState(new_state: .FailedConnect)
-		Const.log("event=remote.connect.failed addr=\(settings.remote_addr) attempt=\(attempt) secure=\(settings.remote_secure)", warning: true)
+		Const.log("event=remote.connect.failed attempt=\(attempt) secure=\(settings.remote_secure)", warning: true)
 
 		scheduleRemoteRetry(after: attempt)
 	}
 
 	func scheduleRemoteRetry(after attempt: Int) {
 		guard attempt < ServerDelegate.remote_retry_max_attempts else {
-			Const.log("event=remote.connect.giving_up addr=\(settings.remote_addr) attempts=\(attempt + 1)", warning: true)
+			Const.log("event=remote.connect.giving_up attempts=\(attempt + 1)", warning: true)
 			return
 		}
 

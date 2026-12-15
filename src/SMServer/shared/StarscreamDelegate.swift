@@ -9,12 +9,13 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 	var request_manager = RequestManager.sharedManager
 	static let sharedDelegate = StarscreamDelegate()
 
+	private(set) var registrationIssue: String?
 	func registerAndConnect() -> Bool {
+		registrationIssue = nil
 		guard let id = (settings.remote_id ?? getID()) else {
 			return false
 		}
 
-		Const.log("Got remote id: '\(id)'")
 
 		settings.remote_id = id
 		let url_encoded = settings.password.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? settings.password
@@ -64,15 +65,24 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 		let group = DispatchGroup()
 		group.enter()
 
-		Const.log("Creating session with url \(url)")
 
-		self.getURLSessionAndRequest(url, completion: {(data, _, _) in
-			if let data = data {
-				ret_str = String(data: data, encoding: .utf8)
+		self.getURLSessionAndRequest(url, completion: { data, response, error in
+			defer { group.leave() }
+			if let error = error as NSError? {
+				self.registrationIssue = error.domain == NSURLErrorDomain && error.code == -1009
+					? "Network unavailable (-1009). Check the data permissions for SMServer in iOS Settings."
+					: "Remote registration failed (\(error.code))."
+				return
 			}
-			group.leave()
+			guard let http = response as? HTTPURLResponse else { return }
+			guard (200..<300).contains(http.statusCode) else {
+				self.registrationIssue = "Remote registration failed (HTTP \(http.statusCode))."
+				return
+			}
+			if let data = data, let id = String(data: data, encoding: .utf8), !id.isEmpty {
+				ret_str = id
+			}
 		})
-
 		group.wait()
 		return ret_str
 	}
@@ -95,11 +105,9 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 		let group = DispatchGroup()
 		group.enter()
 
-		Const.log("Removing session with id \(settings.remote_id ?? "unknown")")
 
 		self.getURLSessionAndRequest(url, completion: {(data, _, error) in
-			if let err = error {
-				Const.log("Could not remove session: \(err)")
+			if error != nil {
 				succeeded = false
 			}
 
@@ -131,7 +139,6 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 	}
 
 	func didReceive(event: WebSocketEvent, client: WebSocket) {
-		Const.log("Received event: \(event)")
 		switch event {
 			case .connected(_):
 				setSocketState(new_state: .Connected)
@@ -171,25 +178,21 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 		let charging = state == .charging || state == .full
 
 		let msg = SocketMessage.battery(perc, charging: charging)
-		Const.log("Sending battery msg: \(msg)")
 		self.sendData(data: msg.json())
 	}
 
 	func sendTyping(_ chat: String, typing: Bool) {
 		let msg = SocketMessage.typing(chat, active: typing)
-		Const.log("Sending typing msg: \(msg)")
 		self.sendData(data: msg.json())
 	}
 
 	func sendNewMessage(_ msg: [String:Any]) {
 		let new_msg = SocketMessage.newMessage(msg)
-		Const.log("Sending new msg: \(msg)")
 		self.sendData(data: new_msg.json())
 	}
 
 	func sendData(data: Any) {
 		let json = Const.encodeToJson(object: data, title: nil)
-		Const.log("Sending data: \(json)")
 		socket?.write(string: json)
 	}
 }
