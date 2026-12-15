@@ -205,6 +205,7 @@ struct SettingsView: View {
 		}
 	}
 
+    @AppStorage("allowRemoteReconnectV6") private var allowRemoteReconnect = false
 	private var remoteSection: some View {
 		Section {
 			Button {
@@ -219,6 +220,10 @@ struct SettingsView: View {
 			}
 
 			if settings.run_remote {
+                Toggle("Allow remote reconnect requests", isOn: $allowRemoteReconnect)
+                Text("An authorized server can request a new secure connection while this app is online. Automatic recovery works independently.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
                 RemoteGroupPicker()
 				VStack(alignment: .leading, spacing: 6) {
 					Text("Remote address")

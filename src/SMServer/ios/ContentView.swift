@@ -91,6 +91,7 @@ final class ServerController: ObservableObject {
 	private var tweakTimer: Timer? = nil
 	private var tweakPollInFlight: Bool = false
 	private var didPrepare: Bool = false
+    private var waitingForNetwork = false
 	private var noticeToken: Int = 0
 	private let tweakQueue = DispatchQueue(label: "com.ianwelker.smserver.ui.tweak", qos: .utility)
 	private static let tweakPollInterval: TimeInterval = 30
@@ -153,7 +154,7 @@ final class ServerController: ObservableObject {
 				Const.log("event=ui.server.autostart port=\(settings.server_port)")
 				start()
 			} else {
-				Const.log("event=ui.server.autostart_skipped reason=no_wifi", warning: true)
+                waitingForNetwork = true
 			}
 		}
 	}
@@ -179,6 +180,7 @@ final class ServerController: ObservableObject {
 		}
 
 		isBusy = true
+        waitingForNetwork = false
 		let port = settings.server_port
 		Const.log("event=ui.server.start port=\(port) socket_port=\(settings.socket_port) secure=\(settings.is_secure) remote=\(settings.run_remote)")
 
@@ -307,6 +309,7 @@ final class ServerController: ObservableObject {
 			DispatchQueue.main.async {
 				self.tweakPollInFlight = false
 				self.tweakStatus = status
+                self.server.starscream.notePlugin(status.reachable && status.connected)
 				Const.log("event=ui.tweak.status reachable=\(status.reachable) connected=\(status.connected) version=\(status.version ?? "none") latency_ms=\(status.latencyMs) reason=\(reason)", warning: !status.reachable)
 				completion?()
 			}
@@ -401,19 +404,26 @@ final class ServerController: ObservableObject {
 		observers.append(NotificationCenter.default.addObserver(forName: ServerController.networkChangeNotification, object: nil, queue: .main) { [weak self] _ in
 			Const.log("event=ui.network.changed")
 			self?.refreshNetwork()
-			self?.refreshStatus()
-		})
+            self?.refreshStatus()
+            if let self = self, self.waitingForNetwork, self.canStart, self.settings.start_on_load {
+                self.start()
+            }
+        })
 
-		observers.append(NotificationCenter.default.addObserver(forName: Notification.Name(Const.ss_changed_notification), object: nil, queue: .main) { [weak self] notification in
+        observers.append(NotificationCenter.default.addObserver(forName: Notification.Name(Const.ss_changed_notification), object: nil, queue: .main) { [weak self] notification in
 			guard let state = notification.object as? SocketState else { return }
 			self?.socketStateChanged(state)
 		})
 
 		observers.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
 			self?.refreshNetwork()
-			self?.refreshStatus()
-		})
-	}
+            self?.refreshStatus()
+            self?.server.starscream.checkConnection()
+            if let self = self, self.waitingForNetwork, self.canStart, self.settings.start_on_load {
+                self.start()
+            }
+        })
+    }
 
 	private func socketStateChanged(_ state: SocketState) {
 		syncRemoteError()
@@ -423,14 +433,11 @@ final class ServerController: ObservableObject {
 				socketStatusText = "Remote socket disconnected"
 				remoteId = nil
 				Const.log("event=ui.socket.disconnected retry=\(retry)")
-				if retry {
-					reconnectSocket()
-				}
+                if retry { socketStatusText = "Remote socket waiting to reconnect" }
 			case .Connecting:
 				socketStatusText = "Remote socket connecting…"
 			case .Connected:
 				remoteId = settings.remote_id
-				server.remote_retry_attempt = 0
 				socketStatusText = settings.remote_id == nil ? "Remote socket connected, but no remote id; restart to retry" : "Remote socket connected"
 				Const.log("event=ui.socket.connected has_remote_id=\(settings.remote_id != nil)")
 			case .Reconnecting:
@@ -442,21 +449,10 @@ final class ServerController: ObservableObject {
 		}
 	}
 
-    private func reconnectSocket() {
-        guard isRunning, settings.run_remote else { return }
-        // Registration starting does not mean the WebSocket handshake succeeded.
-        server.scheduleRemoteRetry(after: min(server.remote_retry_attempt, 6))
-    }
-
 	private func startTimers() {
 		if uptimeTimer == nil {
 			let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
 				self?.refreshStatus()
-                if let server = self?.server, server.did_start, server.settings.run_remote,
-                    case .Connected = server.starscream.socket_state,
-                    Date().timeIntervalSince(server.starscream.lastSignal) > 95 {
-                    server.starscream.socketDisconnected()
-                }
             }
             RunLoop.main.add(timer, forMode: .common)
             uptimeTimer = timer

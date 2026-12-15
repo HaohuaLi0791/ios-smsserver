@@ -164,16 +164,11 @@ class ServerDelegate {
 	static let auth_lock = NSLock()
 	var watcher: IPCTextWatcher? = nil
 
-	var restarted_recently: Bool = false
+    private var reloadPending: DispatchWorkItem?
 	var did_start = false
 	var started_at: Date? = nil
 	var routes_registered = false
 	var last_remote_error: String? = nil
-	var remote_retry_attempt: Int = 0
-	static let remote_retry_max_attempts: Int = 8
-	static let remote_retry_base_delay: Double = 5
-	static let remote_retry_max_delay: Double = 120
-
 	var main_page: String = ""
 	var gatekeeper_page: String = ""
 	var custom_style: String = ""
@@ -228,22 +223,18 @@ class ServerDelegate {
 	}
 
 	@objc func reloadServer(_: Notification) {
-		if restarted_recently || !settings.reload_on_network_change || (!self.server.isListening && !self.did_start) { return }
-
-		Const.log("event=server.network_change action=restart")
-
-		restarted_recently = true
-
-		self.stopServers(from_nc_change: true)
-
-		if settings.override_no_wifi || Const.getWiFiAddress() != nil {
-			_ = self.startServers(false)
-		}
-
-		DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: {
-			self.restarted_recently = false
-		})
-	}
+        reloadPending?.cancel()
+        guard settings.reload_on_network_change, did_start else { return }
+        let pending = DispatchWorkItem { [weak self] in
+            guard let self = self, self.did_start, self.settings.reload_on_network_change else { return }
+            self.stopServers(from_nc_change: true)
+            if self.settings.override_no_wifi || Const.getWiFiAddress() != nil {
+                _ = self.startServers(false)
+            }
+        }
+        reloadPending = pending
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: pending)
+    }
 
 	func reloadVars() {
 		self.loadFiles()
@@ -356,9 +347,6 @@ class ServerDelegate {
 
 		registerRoutes()
 
-		if and_socket && settings.run_remote {
-			connectRemote(attempt: 0)
-		}
 
 		_ = server.startListening(nil, portNumber: UInt(settings.server_port))
 		socket.startServer(port: settings.socket_port)
@@ -383,12 +371,15 @@ class ServerDelegate {
 		guard isRunning() else {
 			server.stopListening()
 			socket.stopServer()
+			self.did_start = false
 			starscream.disconnect()
 			self.started_at = nil
 			Const.log("event=server.start.failed port=\(settings.server_port) socket_port=\(settings.socket_port)", warning: true)
 			return (false, "Unable to start local server. Please try again.")
 		}
 
+        if and_socket { starscream.begin(self) }
+        else { DispatchQueue.main.async { self.starscream.checkConnection() } }
 		Const.log("event=server.started port=\(settings.server_port) socket_port=\(settings.socket_port) secure=\(settings.is_secure) web=\(settings.run_web_interface)")
 
 		return (isRunning(), "Could not start server; unknown error. Please respring/ldrestart/reinstall, etc. and try again")
@@ -401,6 +392,7 @@ class ServerDelegate {
 		Const.log("event=server.stopped network_change=\(from_nc_change)")
 
 		if !from_nc_change {
+			self.did_start = false
 			self.starscream.disconnect()
 			self.last_remote_error = nil
 
@@ -408,49 +400,12 @@ class ServerDelegate {
 			settings.authenticated_addresses = [String]()
 			ServerDelegate.auth_lock.unlock()
 			ServerDelegate.sessions.removeAll()
-			self.did_start = false
 			self.started_at = nil
 		}
 	}
 
 	func isRunning() -> Bool {
 		return server.isListening && socket.server != nil && socket.server?.isRunning ?? false
-	}
-
-	func connectRemote(attempt: Int) {
-		remote_retry_attempt = attempt
-
-		if starscream.registerAndConnect() {
-			last_remote_error = nil
-			Const.log("event=remote.connect.started attempt=\(attempt)")
-			return
-		}
-
-		let message = starscream.registrationIssue ?? "Remote connection failed. The local server keeps running."
-		last_remote_error = message
-		starscream.setSocketState(new_state: .FailedConnect)
-		Const.log("event=remote.connect.failed attempt=\(attempt) secure=\(settings.remote_secure)", warning: true)
-
-		scheduleRemoteRetry(after: attempt)
-	}
-
-	func scheduleRemoteRetry(after attempt: Int) {
-		let next = min(attempt, ServerDelegate.remote_retry_max_attempts)
-        let delay = min(ServerDelegate.remote_retry_base_delay * pow(2.0, Double(next)), ServerDelegate.remote_retry_max_delay)
-		Const.log("event=remote.connect.retry_scheduled attempt=\(attempt + 1) delay_s=\(Int(delay))")
-
-		DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
-			guard self.did_start, self.settings.run_remote else {
-				Const.log("event=remote.connect.retry_cancelled reason=\(self.did_start ? "remote_disabled" : "server_stopped")")
-				return
-			}
-			switch self.starscream.socket_state {
-				case .Connected, .Connecting, .Reconnecting:
-					Const.log("event=remote.connect.retry_skipped state=\(self.starscream.socket_state)")
-				default:
-					self.connectRemote(attempt: next + 1)
-			}
-		}
 	}
 
 	func tweakPing() -> [String: Any]? {
