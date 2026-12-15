@@ -1,75 +1,49 @@
-name: Build SMServer release
-
-on:
-  push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
-
+name: Build iOS 15 rootless packages
+on: workflow_dispatch
+permissions:
+  contents: read
 jobs:
   build:
-    name: Build rootless debs
-    runs-on: macos-14
-
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      COCOAPODS_DISABLE_STATS: 'true'
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Select Xcode
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Prepare toolchain
         run: |
-          XCODE=$(ls /Applications | grep -E '^Xcode.*\.app$' | sort -V | tail -1)
-          sudo xcode-select -s "/Applications/${XCODE}/Contents/Developer"
+          if test -d /Applications/Xcode_16.4.app; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          fi
           xcodebuild -version
-
-      - name: Install dependencies
+          command -v ldid || brew install ldid
+          command -v pod || brew install cocoapods
+          git init -q "$HOME/theos"
+          git -C "$HOME/theos" fetch -q --depth=1 https://github.com/theos/theos.git cdc3404953920f96877a4701ed083f64616d7d4c
+          git -C "$HOME/theos" checkout -q --detach FETCH_HEAD
+          git -C "$HOME/theos" remote add origin https://github.com/theos/theos.git
+          git -C "$HOME/theos" submodule update --init --recursive --depth 1 --jobs 4
+      - name: Compile and package
+        run: bash package/build-rootless.sh
+      - name: Check binaries and hash both packages
+        working-directory: package/out
         run: |
-          brew install ldid cocoapods
-          git clone --quiet --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-
-      - name: Apply tag version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          sed -i '' "s/^Version:.*/Version: ${VERSION}/" libsmserver/control package/DEBIAN/control
-          echo "event=version_applied version=${VERSION}"
-
-      - name: Build
-        run: |
-          export THEOS="$HOME/theos"
-          ./package/build-rootless.sh
-
-      - name: Upload debs
-        uses: actions/upload-artifact@v4
+          set -- *.deb
+          test "$#" = 2
+          for f in "$@"; do
+            ar -t "$f" | grep -E '^data.tar'
+          done
+          shasum -a 256 *.deb > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: smserver-rootless-debs
-          path: package/out/*.deb
+          path: |
+            package/out/*.deb
+            package/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
 
-  release:
-    name: Create release
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: "SMServer ${{ github.ref_name }} – rootless iOS 15/16"
-          body: |
-            ## SMServer – rootless iOS 15/16 (Dopamine / palera1n)
-
-            1. Install the `com.janshai.libsmserver` deb
-            2. Install the `com.ianwelker.smserver` deb (its postinst resprings)
-            3. On Dopamine, make sure every installed Mach-O is in the jailbreak trust cache (`package/device-install.sh` does this)
-            4. Open SMServer and start the server
-          files: artifacts/*.deb
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
