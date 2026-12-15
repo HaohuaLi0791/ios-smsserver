@@ -224,6 +224,7 @@ struct SettingsView: View {
                 Text("An authorized server can request a new secure connection while this app is online. Automatic recovery works independently.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
+                TrustedGroupSettings()
                 RemoteGroupPicker()
 				VStack(alignment: .leading, spacing: 6) {
 					Text("Remote address")
@@ -506,6 +507,7 @@ private struct RemoteGroupPicker: View {
         })
     }
     @State private var labels = [String:String]()
+    @AppStorage("autoGroupsV7") private var automatic = false
     @State private var loading = false
     private var chosen: Set<String> { RemoteGroup.selection(raw) }
     private func selection(for id: String) -> Binding<Bool> {
@@ -535,8 +537,12 @@ private struct RemoteGroupPicker: View {
                         .font(.footnote)
                 }
             }
-            if !chosen.isEmpty {
-                Button("Block all groups", role: .destructive) { reactions = ""; media = ""; raw = "" }
+            if !chosen.isEmpty || automatic {
+                Button("Block all groups", role: .destructive) {
+                    reactions = ""; media = ""; raw = ""; automatic = false
+                    TrustedGroups.reset()
+                    UserDefaults.standard.removeObject(forKey:"enrolledGroupsV7")
+                }
             }
             Button(loading ? "Loading…" : "Load recent groups on this device") {
                 loading = true
@@ -552,7 +558,7 @@ private struct RemoteGroupPicker: View {
                     DispatchQueue.main.async { labels = result; loading = false }
                 }
             }.disabled(loading)
-            if chosen.isEmpty { Text("No conversations shared").font(.caption) }
+            if chosen.isEmpty && !automatic { Text("No conversations shared").font(.caption) }
         }
     }
 }
@@ -565,4 +571,29 @@ struct ShareSheet: UIViewControllerRepresentable {
 	}
 
 	func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+private struct TrustedGroupSettings: View {
+    @AppStorage("autoGroupsV7") private var enabled = false
+    @AppStorage("trustedAddressesV7") private var addresses = ""
+    private var count: Int { TrustedGroups.parse(addresses).count }
+    var body: some View {
+        VStack(alignment:.leading, spacing:8) {
+            Toggle("Auto-allow trusted groups",isOn:$enabled)
+                .disabled(!enabled && count == 0)
+                .onChange(of:enabled) { value in
+                    TrustedGroups.reset()
+                    if !value { UserDefaults.standard.removeObject(forKey:"enrolledGroupsV7") }
+                }
+            TextField("Trusted iMessage numbers or emails",text:$addresses)
+                .keyboardType(.asciiCapable)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .disabled(enabled)
+            Text(count == 0 ? "Enter a +country-code number or iMessage email. Separate entries with commas." : "Trusted addresses on this device: \(count)")
+                .font(.caption)
+            Text("Checks apply to selected groups too. Only groups with a trusted member and one other participant qualify. The server must also approve. New groups share text only. Disable before editing.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
 }

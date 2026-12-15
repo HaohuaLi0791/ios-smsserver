@@ -6,14 +6,18 @@ enum RemoteGroup {
     static func validID(_ s: String) -> Bool {
         s.range(of: #"^chat[0-9]{16,20}$"#, options: .regularExpression) != nil
     }
-    // No automatic migration or discovery. The user selects every group locally.
     static let maxGroups = 20
     static func selection(_ raw: String) -> Set<String> {
         let entries = raw.split(separator: ",").map(String.init)
         guard entries.count <= maxGroups, entries.allSatisfy({ validID($0) }) else { return [] }
         return Set(entries)
     }
-    static func allowed(_ id: String) -> Bool {
+    static func allowed(_ id:String) -> Bool {
+        if !TrustedGroups.enabled { return manual(id) }
+        guard let members = TrustedGroups.roster(id) else { return false }
+        return manual(id) || TrustedGroups.valid(id,members)
+    }
+    static func manual(_ id: String) -> Bool {
         let raw = UserDefaults.standard.string(forKey: "remoteAllowedGroupsV3") ?? ""
         return validID(id) && selection(raw).contains(id)
     }
@@ -44,6 +48,61 @@ enum RemoteGroup {
     }
 }
 
+
+// Group discovery requires local opt-in AND a separate positive relay decision.
+// No contacts, display names, body text or attachments in a discovery offer.
+enum TrustedGroups {
+    static var enabled: Bool { UserDefaults.standard.bool(forKey:"autoGroupsV7") }
+    static func address(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        guard value.utf8.count <= 254,
+              value.range(of:#"^(?:\+[1-9][0-9]{6,14}|[^\s,@]+@[^\s,@]+\.[^\s,@]+)$"#,options:.regularExpression) != nil else { return nil }
+        return value
+    }
+    static func parse(_ input: String) -> Set<String> {
+        let entries = input.components(separatedBy:",")
+        let addresses = entries.compactMap { address($0) }
+        guard entries.count <= 32, addresses.count == entries.count else { return [] }
+        return Set(addresses)
+    }
+    static var trusted: Set<String> {
+        parse(UserDefaults.standard.string(forKey:"trustedAddressesV7") ?? "")
+    }
+    static func roster(_ group: String, requireTrust: Bool = true) -> [String]? {
+        guard RemoteGroup.validID(group) else { return nil }
+        let local = trusted
+        if requireTrust && (!enabled || local.isEmpty) { return nil }
+        let chat = ChatDelegate.shared()
+        var db = chat.createConnection()
+        guard db != nil else { return nil }
+        defer { chat.closeDatabase(&db) }
+        // Never mix handles from SMS and iMessage siblings of the same group.
+        let rows = chat.selectFromSql(db:db, columns:["c.ROWID","h.id"],
+            table:"chat c JOIN chat_handle_join j ON j.chat_id=c.ROWID JOIN handle h ON h.ROWID=j.handle_id",
+            condition:"WHERE c.chat_identifier=? AND c.service_name='iMessage'",args:[group],num_items:129)
+        guard !rows.isEmpty, rows.count <= 128, Set(rows.compactMap { $0["c.ROWID"] }).count == 1 else { return nil }
+        let ids = rows.compactMap { row in row["h.id"].flatMap { address($0) } }
+        let unique = Set(ids)
+        guard ids.count == rows.count, unique.count >= 2, unique.count <= 32,
+              !requireTrust || (!unique.isDisjoint(with:local) && unique.subtracting(local).count == 1) else { return nil }
+        return unique.sorted()
+    }
+    // Only acknowledged rosters can receive content or remote actions.
+    private static let lock = NSLock()
+    private static var grants = [String:[String]]()
+    static func allow(_ group: String, roster: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        if grants.count < RemoteGroup.maxGroups || grants[group] != nil { grants[group] = roster }
+    }
+    static func reset(_ group: String? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        if let group = group { grants.removeValue(forKey:group) } else { grants.removeAll() }
+    }
+    static func valid(_ group: String, _ members: [String]) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return grants[group] == members
+    }
+}
 
 // No remote path or history lookup. The local user opts in separately for
 // each group. Only a new, eligible inbound message can create a one-use offer.

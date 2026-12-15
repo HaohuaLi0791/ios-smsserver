@@ -120,6 +120,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         socket = nil
         settings.remote_id = nil
         deadline = 0
+        clearGroups()
         request_manager.resetRemote()
     }
 
@@ -231,7 +232,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         case .text(let string):
             guard case .Connected = socket_state else { return }
             lastSignal = now
-            if !manage(string) { request_manager.handleString(string) }
+            if !manage(string) && !handleGroupControl(string) { request_manager.handleString(string) }
         case .ping(_), .pong(_):
             lastSignal = now
         default: break
@@ -248,7 +249,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
               params.count == 1, params["health"] as? Int == 6 else { return false }
         if command == "ping" {
             let plugin = now - pluginAt > 90 ? "unknown" : (pluginOK ? "connected" : "disconnected")
-            let status: [String:Any] = ["health":6, "plugin":plugin, "canReconnect":permitsReconnect]
+            let status: [String:Any] = ["health":6, "plugin":plugin, "canReconnect":permitsReconnect,"groupDiscovery":7,"autoGroups":TrustedGroups.enabled]
             sendData(data:["command":"pong","id":id,"data":status])
             return true
         }
@@ -271,10 +272,148 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
     func sendBattery() {}
     func sendTyping(_ chat: String, typing: Bool) {}
 
+private struct Invitation {
+        let id: String
+        let roster: [String]
+        var events: [[String:Any]]
+    }
+    private var invitations = [String:Invitation]()
+    private var offeredSession = false
+    private var knownGroups = Set<String>()
+    private var typing = [String:String]()
+    private var recent = [String:(String,TimeInterval)]()
+    private var remembered: Set<String> {
+        let saved = UserDefaults.standard.string(forKey:"enrolledGroupsV7") ?? ""
+        return RemoteGroup.selection(saved)
+    }
+
+    private func stopTyping(_ group: String) {
+        if typing.removeValue(forKey:group) != nil {
+            ServerDelegate.sender.sendTyping(false, forChat:group)
+        }
+    }
+    private func clearGroups() {
+        for group in Array(typing.keys) { stopTyping(group) }
+        invitations.removeAll()
+        offeredSession = false
+        knownGroups.removeAll()
+        recent.removeAll()
+        TrustedGroups.reset()
+    }
+    private func handleGroupControl(_ text: String) -> Bool {
+        guard text.utf8.count <= 1024, let object = Const.jsonToDict(string:text),
+              let command = object["command"] as? String,
+              let params = object["params"] as? [String:Any] else { return false }
+        if command == "group-mode" {
+            offeredSession = params["version"] as? Int == 7
+            if offeredSession && TrustedGroups.enabled {
+                for group in remembered where !RemoteGroup.manual(group) {
+                    guard let ids = TrustedGroups.roster(group) else { continue }
+                    offerGroup(group,ids:ids,events:[])
+                }
+            }
+            return true
+        }
+        guard let group = params["conversation"] as? String, RemoteGroup.validID(group) else { return false }
+        if command == "group-accepted" {
+            guard offeredSession, let offer = invitations[group], object["id"] as? String == offer.id else { return true }
+            invitations.removeValue(forKey:group)
+            guard params["allowed"] as? Bool == true, TrustedGroups.roster(group) == offer.roster else {
+                TrustedGroups.reset(group)
+                return true
+            }
+            TrustedGroups.allow(group,roster:offer.roster)
+            let keep = remembered.union([group])
+            if keep.count <= RemoteGroup.maxGroups {
+                UserDefaults.standard.set(keep.sorted().joined(separator:","), forKey:"enrolledGroupsV7")
+            }
+            for event in offer.events { forward(event, group:group) }
+            return true
+        }
+        if command == "group-typing" {
+            guard offeredSession, let guid = params["guid"] as? String, UUID(uuidString:guid) != nil,
+                  let active = params["active"] as? Bool else { return true }
+            if !active {
+                if typing[group] == guid { stopTyping(group) }
+                return true
+            }
+            guard settings.send_typing, let origin = recent[guid],
+                  origin.0 == group, now - origin.1 < 120, RemoteGroup.allowed(group),
+                  TrustedGroups.roster(group,requireTrust:false) != nil else { return true }
+            recent.removeValue(forKey:guid)
+            typing[group] = guid
+            ServerDelegate.sender.sendTyping(true,forChat:group)
+            DispatchQueue.main.asyncAfter(deadline:.now()+8) { [weak self] in
+                if self?.typing[group] == guid { self?.stopTyping(group) }
+            }
+            return true
+        }
+        if command == "get-name", offeredSession, TrustedGroups.enabled,
+           !RemoteGroup.manual(group), let query = object["id"] as? String {
+            guard knownGroups.contains(group) || remembered.contains(group), query.utf8.count == 32 else { return true }
+            let ids = TrustedGroups.roster(group) ?? []
+            if ids.isEmpty { TrustedGroups.reset(group); stopTyping(group) }
+            let data: [String:Any] = ["chat_identifier":group,"is_group":true,
+                "members":ids.map { ["chat_identifier":$0] },"group_protocol":2,"auto_protocol":7]
+            sendData(data:["command":"get-name","id":query,"data":data,"last":true])
+            return true
+        }
+        return false
+    }
+
+    private func forward(_ msg: [String:Any], group:String) {
+        guard RemoteGroup.allowed(group), let safe=RemoteMedia.outgoing(msg,group:group) else { return }
+        if safe["is_from_me"] as? Bool == false, let guid=safe["guid"] as? String {
+            let t = now
+            recent = recent.filter { t - $0.value.1 < 120 }
+            if recent.count < 256 { recent[guid] = (group,t) }
+        }
+        sendData(data:SocketMessage.newMessage(safe).json())
+    }
+
     func sendNewMessage(_ msg: [String:Any]) {
-        guard let group = msg["chat_identifier"] as? String, RemoteGroup.allowed(group),
-              let safe = RemoteMedia.outgoing(msg, group:group) else { return }
-        self.sendData(data:SocketMessage.newMessage(safe).json())
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.sendNewMessage(msg) }
+            return
+        }
+        guard permitted, case .Connected = socket_state,
+              let group = msg["chat_identifier"] as? String, RemoteGroup.validID(group),
+              msg["is_group"] as? Bool == true, msg["imessage"] as? Bool == true else { return }
+        if RemoteGroup.manual(group) { forward(msg,group:group); return }
+        guard offeredSession, TrustedGroups.enabled else { return }
+        guard let ids = TrustedGroups.roster(group) else {
+            invitations.removeValue(forKey:group)
+            TrustedGroups.reset(group)
+            stopTyping(group)
+            return
+        }
+        if TrustedGroups.valid(group,ids) {
+            if msg["is_from_me"] as? Bool == true { forward(msg,group:group); return }
+        } else { TrustedGroups.reset(group) }
+        if (msg["group_action_type"] as? Int ?? 0) != 0 {
+            if invitations[group] == nil { offerGroup(group,ids:ids,events:[]) }
+            return
+        }
+        // Hold only eligible new text in memory. No history replay or attachment opt-in.
+        guard msg["is_from_me"] as? Bool == false, let safe = RemoteGroup.message(msg,inGroup:group),
+              let who = safe["id"] as? String, let address = TrustedGroups.address(who),
+              ids.contains(address), (safe["date_edited"] as? Int ?? 0) == 0,
+              (safe["date_retracted"] as? Int ?? 0) == 0 else { return }
+        if var offer = invitations[group], offer.roster == ids {
+            if offer.events.count < 20 { offer.events.append(safe); invitations[group] = offer }
+            return
+        }
+        offerGroup(group,ids:ids,events:[safe])
+    }
+    private func offerGroup(_ group:String, ids:[String], events:[[String:Any]]) {
+        guard invitations.count < 20, knownGroups.contains(group) || knownGroups.count < 20 else { return }
+        let id = UUID().uuidString.lowercased()
+        knownGroups.insert(group)
+        invitations[group] = Invitation(id:id,roster:ids,events:events)
+        sendData(data:["command":"group-offer","id":id,"data":["conversation":group,"version":7] as [String:Any]])
+        DispatchQueue.main.asyncAfter(deadline:.now()+45) { [weak self] in
+            if self?.invitations[group]?.id == id { self?.invitations.removeValue(forKey:group) }
+        }
     }
 
     func sendData(data: Any) {
