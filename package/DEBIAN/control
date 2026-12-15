@@ -1,7 +1,7 @@
 Package: com.ianwelker.smserver
-Depends: openssl, com.janshai.libsmserver (>= 0.9.3)
+Depends: openssl, com.janshai.libsmserver (>= 0.9.3+group2)
 Name: SMServer
-Version: 0.9.4+net1
+Version: 0.9.4+net2
 Architecture: iphoneos-arm64
 Description: Send texts from your browser!
 Maintainer: June Welker <junewelker@gmail.com>

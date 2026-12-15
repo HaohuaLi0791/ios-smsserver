@@ -430,6 +430,7 @@ final class ServerController: ObservableObject {
 				socketStatusText = "Remote socket connecting…"
 			case .Connected:
 				remoteId = settings.remote_id
+				server.remote_retry_attempt = 0
 				socketStatusText = settings.remote_id == nil ? "Remote socket connected, but no remote id; restart to retry" : "Remote socket connected"
 				Const.log("event=ui.socket.connected has_remote_id=\(settings.remote_id != nil)")
 			case .Reconnecting:
@@ -441,25 +442,24 @@ final class ServerController: ObservableObject {
 		}
 	}
 
-	private func reconnectSocket() {
-		Const.log("event=ui.socket.reconnect")
-		let starscream = server.starscream
-
-		DispatchQueue.global(qos: .utility).async {
-			starscream.setSocketState(new_state: .Reconnecting)
-			let connected = starscream.registerAndConnect()
-			starscream.setSocketState(new_state: connected ? .Connected : .FailedConnect)
-			Const.log("event=ui.socket.reconnect_result success=\(connected)", warning: !connected)
-		}
-	}
+    private func reconnectSocket() {
+        guard isRunning, settings.run_remote else { return }
+        // Registration starting does not mean the WebSocket handshake succeeded.
+        server.scheduleRemoteRetry(after: min(server.remote_retry_attempt, 6))
+    }
 
 	private func startTimers() {
 		if uptimeTimer == nil {
 			let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
 				self?.refreshStatus()
-			}
-			RunLoop.main.add(timer, forMode: .common)
-			uptimeTimer = timer
+                if let server = self?.server, server.did_start, server.settings.run_remote,
+                    case .Connected = server.starscream.socket_state,
+                    Date().timeIntervalSince(server.starscream.lastSignal) > 95 {
+                    server.starscream.socketDisconnected()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            uptimeTimer = timer
 		}
 
 		if tweakTimer == nil {

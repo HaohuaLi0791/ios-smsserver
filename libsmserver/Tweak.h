@@ -124,6 +124,7 @@
 @end
 
 @interface IMMessage : NSObject
+@property (nonatomic,copy) NSString *threadIdentifier;
 + (id)instantMessageWithText:(id)arg1 flags:(unsigned long long)arg2;
 + (id)instantMessageWithText:(id)arg1 flags:(unsigned long long)arg2 threadIdentifier:(id)arg3;
 - (NSString *)guid;

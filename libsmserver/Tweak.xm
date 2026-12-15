@@ -41,7 +41,7 @@ static NSString *const SMSIDStatusService = @"com.apple.madrid";
 static NSString *const SMSIDStatusListener = @"SMServer-IDStatusQuery";
 static unsigned long long const SMSModernCapabilities = 4485895ULL;
 static unsigned int const SMSLegacyCapabilities = 17159;
-static NSString *const SMSTweakVersion = @"0.9.3+group1";
+static NSString *const SMSTweakVersion = @"0.9.3+group2";
 static BOOL SMSInSpringBoard = NO;
 
 static id SMSRunOnMain(NSString *label, id (^block)(void)) {
@@ -792,6 +792,9 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 - (NSDictionary *)sendText:(id)vals {
 	NSString *address = SMSStringArg(vals, @"address");
 	NSString *body = SMSStringArg(vals, @"body") ?: @"";
+    NSString *reply = SMSStringArg(vals, @"reply_to_guid");
+    if (reply.length && (![[NSUUID alloc] initWithUUIDString:reply] || ![address hasPrefix:@"chat"] || [address containsString:@"@"]))
+        return SMSSendResult(NO, @"invalid_reply", nil, nil);
 	NSString *subject = SMSStringArg(vals, @"subject") ?: @"";
 	NSString *from = [SMSStringArg(vals, @"from") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	id rawAttachments = [vals isKindOfClass:[NSDictionary class]] ? vals[@"attachment"] : nil;
@@ -883,7 +886,28 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 				SMSLog(@"event=send_text_failed reason=message_from_composition_nil");
 				return SMSSendResult(NO, @"compose_failed", nil, nil);
 			}
-			Class serviceClass = %c(IMServiceImpl);
+			if (reply.length) {
+                if (!groupOnly || attachments.count || ![chat respondsToSelector:@selector(messageForGUID:)] ||
+                    ![message respondsToSelector:@selector(setThreadIdentifier:)] || ![message respondsToSelector:@selector(threadIdentifier)])
+                    return SMSSendResult(NO, @"thread_unavailable", service, nil);
+                IMMessage *parent = [chat messageForGUID:reply];
+                if (!parent || ![[parent guid] isEqualToString:reply])
+                    return SMSSendResult(NO, @"wrong_parent", service, nil);
+                NSString *thread = [parent respondsToSelector:@selector(threadIdentifier)] ? [parent threadIdentifier] : nil;
+                if (!thread.length) {
+                    typedef NSString *(*MakeThread)(id);
+                    MakeThread create = (MakeThread)dlsym(RTLD_DEFAULT, "IMCreateThreadIdentifierForMessagePartChatItem");
+                    id part = create ? SMSChatItemForGUID(chat,reply) : nil;
+                    Class partClass = NSClassFromString(@"IMMessagePartChatItem");
+                    if (part && partClass && [part isKindOfClass:partClass]) thread = create(part);
+                }
+                if (![thread isKindOfClass:[NSString class]] || !thread.length)
+                    return SMSSendResult(NO, @"thread_unavailable", service, nil);
+                message.threadIdentifier = thread;
+                if (![message.threadIdentifier isEqualToString:thread])
+                    return SMSSendResult(NO, @"thread_failed", service, nil);
+            }
+            Class serviceClass = %c(IMServiceImpl);
 			id smsService = [serviceClass respondsToSelector:@selector(smsService)] ? [serviceClass smsService] : nil;
 			if (groupOnly) {
 				id im = [serviceClass respondsToSelector:@selector(iMessageService)] ? [serviceClass iMessageService] : nil;

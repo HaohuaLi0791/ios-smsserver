@@ -1,6 +1,6 @@
 Package: com.janshai.libsmserver
 Name: libsmserver
-Version: 0.9.3+group1
+Version: 0.9.3+group2
 Architecture: iphoneos-arm64
 Description: Support tweak for the SMServer app. Required to send texts.
 Maintainer: Janshai

@@ -72,7 +72,8 @@ final class ChatDelegate {
 		}
 		sqlite3_finalize(statement)
 
-		let columns = names.contains("destination_caller_id") ? ["m.destination_caller_id"] : []
+		let columns = ["destination_caller_id", "thread_originator_guid", "item_type", "group_action_type"]
+            .filter { names.contains($0) }.map { "m." + $0 }
 		receiving_address_columns = columns
 		Const.log("event=message_columns destination_caller_id=\(!columns.isEmpty) total=\(names.count)")
 		return columns
@@ -530,7 +531,7 @@ final class ChatDelegate {
 
 		var messages: [[String:Any]] = selectFromSql(
 			db: db,
-			columns: ["m.ROWID", "m.guid", "m.text", "m.attributedBody", "m.subject", "m.is_from_me", "m.date", "m.date_read", "m.service", "m.cache_has_attachments", "m.balloon_bundle_id", "m.payload_data", "m.associated_message_guid", "m.associated_message_type", "m.item_type", "m.group_action_type", "m.other_handle", "h.id"] + receivingAddressColumns(db: db),
+			columns: ["m.ROWID", "m.guid", "m.text", "m.attributedBody", "m.subject", "m.is_from_me", "m.date", "m.date_read", "m.service", "m.cache_has_attachments", "m.balloon_bundle_id", "m.payload_data", "m.associated_message_guid", "m.associated_message_type", "m.other_handle", "h.id"] + receivingAddressColumns(db: db),
 			table: "message m",
 			condition: "left join handle h on h.ROWID = m.handle_id where m.ROWID in (select message_id from chat_message_join where chat_id in (select ROWID from chat where chat_identifier is \(fixed_num)\(from_string))) order by m.date desc",
 			args: num.split(separator: ",").map({String($0)}),

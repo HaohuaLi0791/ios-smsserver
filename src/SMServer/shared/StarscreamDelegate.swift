@@ -12,6 +12,10 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 	private(set) var registrationIssue: String?
 	func registerAndConnect() -> Bool {
 		registrationIssue = nil
+        guard settings.remote_secure else {
+            registrationIssue = "Enable Connect securely for remote groups."
+            return false
+        }
 		guard let id = (settings.remote_id ?? getID()) else {
 			return false
 		}
@@ -20,21 +24,28 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 		settings.remote_id = id
 		let url_encoded = settings.password.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? settings.password
 
-		guard let conn_str = URL(string: "http\(settings.remote_secure ? "s" : "")://\(settings.remote_addr)/connect?id=\(id)&key=\(url_encoded)&sock_type=host") else {
+		guard let conn_str = URL(string: "wss://\(settings.remote_addr)/connect?id=\(id)&key=\(url_encoded)&sock_type=host") else {
 			return false
 		}
 		var req = URLRequest(url: conn_str)
 		req.timeoutInterval = 5
 
-		let pinner = FoundationSecurity(allowSelfSigned: true)
+		let pinner = FoundationSecurity(allowSelfSigned: false)
 
+		socket?.delegate = nil
+		socket?.disconnect()
 		socket = WebSocket(request: req, certPinner: pinner)
 		socket?.respondToPingWithPong = true
 		socket?.delegate = self
 
-		socket?.connect()
-
 		setSocketState(new_state: .Connecting)
+        lastSignal = Date()
+        socket?.connect()
+        let attempt = socket
+        DispatchQueue.main.asyncAfter(deadline: .now()+12) { [weak self, weak attempt] in
+            guard let self = self, let attempt = attempt, self.socket === attempt else { return }
+            if case .Connecting = self.socket_state { self.socketDisconnected() }
+        }
 
 		return true
 	}
@@ -44,8 +55,10 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 		// or else it'll think we accidentally disconnected and will try to reconnect
 		setSocketState(new_state: .Disconnected(false))
 
-		socket?.disconnect()
-		_ = self.deregister() // eh we'll handle the result later
+		socket?.delegate = nil
+        socket?.disconnect()
+        socket = nil
+        if settings.remote_secure { _ = self.deregister() }
 
 		settings.remote_id = nil
 	}
@@ -126,32 +139,22 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 		config.timeoutIntervalForRequest = 10
 		config.timeoutIntervalForResource = 10
 
-		let urlSession: URLSession = {
-			if settings.remote_bypass_cert {
-				return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-			} else {
-				return URLSession(configuration: config)
-			}
-		}()
-
-		let task = urlSession.dataTask(with: request, completionHandler: completion)
+		let urlSession = URLSession(configuration: config)
+        let task = urlSession.dataTask(with: request, completionHandler: completion)
 		task.resume()
 	}
 
-	func didReceive(event: WebSocketEvent, client: WebSocket) {
+	private(set) var lastSignal = Date()
+    func didReceive(event: WebSocketEvent, client: WebSocket) {
+        guard client === socket else { return }
+        lastSignal = Date()
 		switch event {
 			case .connected(_):
+                request_manager.resetRemote()
 				setSocketState(new_state: .Connected)
-			case .disconnected(_, _), .cancelled, .error(_), .reconnectSuggested(_):
+			case .disconnected(_, _), .cancelled, .error(_), .reconnectSuggested(true):
 				socketDisconnected()
 			case .text(let string):
-				// we can't really just send a battery message when they first connect since the .connected(_) event
-				// is only called when it first connects to the remote server, so I guess just send it whenever they request anything?
-				// Ideally we'd have a way of detecting the first request from a certain host, and only sending it on that, but nothing
-				// like that yet.
-				DispatchQueue.main.async {
-					self.sendBattery()
-				}
 				request_manager.handleString(string)
 			default:
 				break
@@ -159,7 +162,10 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 	}
 
 	func socketDisconnected() {
-		switch socket_state {
+        socket?.delegate = nil
+        socket?.disconnect()
+        socket = nil
+        switch socket_state {
 			case .Disconnected(_):
 				break
 			default:
@@ -172,35 +178,19 @@ class StarscreamDelegate : NSObject, WebSocketDelegate {
 		NotificationCenter.default.post(name: Notification.Name(Const.ss_changed_notification), object: new_state)
 	}
 
-	func sendBattery() {
-		let perc = Const.getBatteryLevel()
-		let state = Const.getBatteryState()
-		let charging = state == .charging || state == .full
+	func sendBattery() {}
+    func sendTyping(_ chat: String, typing: Bool) {}
 
-		let msg = SocketMessage.battery(perc, charging: charging)
-		self.sendData(data: msg.json())
-	}
-
-	func sendTyping(_ chat: String, typing: Bool) {
-		let msg = SocketMessage.typing(chat, active: typing)
-		self.sendData(data: msg.json())
-	}
-
-	func sendNewMessage(_ msg: [String:Any]) {
-		let new_msg = SocketMessage.newMessage(msg)
+    func sendNewMessage(_ msg: [String:Any]) {
+		guard let group = RemoteGroup.selected, let safe = RemoteGroup.message(msg, inGroup:group) else { return }
+        let new_msg = SocketMessage.newMessage(safe)
 		self.sendData(data: new_msg.json())
 	}
 
 	func sendData(data: Any) {
+        guard settings.remote_secure, settings.run_remote, case .Connected = socket_state else { return }
 		let json = Const.encodeToJson(object: data, title: nil)
 		socket?.write(string: json)
-	}
-}
-
-extension StarscreamDelegate : URLSessionDelegate {
-	func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-		let urlCredential = URLCredential(trust: challenge.protectionSpace.serverTrust!)
-		completionHandler(.useCredential, urlCredential)
 	}
 }
 

@@ -219,6 +219,7 @@ struct SettingsView: View {
 			}
 
 			if settings.run_remote {
+                RemoteGroupPicker()
 				VStack(alignment: .leading, spacing: 6) {
 					Text("Remote address")
 						.font(.subheadline)
@@ -234,16 +235,11 @@ struct SettingsView: View {
 					Label("Connect securely", systemImage: "lock.shield")
 				}
 
-				if settings.remote_secure {
-					Toggle(isOn: boolSetting(\.remote_bypass_cert, key: "remote_bypass_cert")) {
-						Label("Bypass certificate checks", systemImage: "exclamationmark.shield")
-					}
-				}
 			}
 		} header: {
 			Text("Remote connection")
 		} footer: {
-			Text("Enter the address without a protocol. Changes apply the next time the server starts.")
+			Text("Choose a group on this device. Remote access requires trusted TLS. Private chats and SMS are never forwarded. Restart the server after changing its address.")
 		}
 	}
 
@@ -484,6 +480,40 @@ struct SettingsView: View {
 	private func hideKeyboard() {
 		UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 	}
+}
+
+private struct RemoteGroupPicker: View {
+    @AppStorage("remoteAllowedGroupV2") private var chosen = ""
+    @State private var labels = [String:String]()
+    @State private var loading = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Allowed iMessage group", selection: $chosen) {
+                Text("None · Block all").tag("")
+                if !chosen.isEmpty && labels[chosen] == nil {
+                    Text("Saved group · " + String(chosen.suffix(6))).tag(chosen)
+                }
+                ForEach(labels.keys.sorted(), id: \.self) { id in
+                    Text((labels[id] ?? "Group") + " · " + String(id.suffix(6))).tag(id)
+                }
+            }
+            Button(loading ? "Loading…" : "Load recent groups on this device") {
+                loading = true
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let chats = ChatDelegate.shared().loadChats(num_to_load: 100)
+                    var names = [String:String]()
+                    for row in chats {
+                        guard row["is_group"] as? Bool == true, let id = row["chat_identifier"] as? String,
+                              RemoteGroup.validID(id) else { continue }
+                        names[id] = row["display_name"] as? String ?? "Group"
+                    }
+                    let result = names
+                    DispatchQueue.main.async { labels = result; loading = false }
+                }
+            }.disabled(loading)
+            if chosen.isEmpty { Text("No conversations shared").font(.caption) }
+        }
+    }
 }
 
 struct ShareSheet: UIViewControllerRepresentable {

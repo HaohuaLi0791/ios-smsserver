@@ -435,12 +435,8 @@ class ServerDelegate {
 	}
 
 	func scheduleRemoteRetry(after attempt: Int) {
-		guard attempt < ServerDelegate.remote_retry_max_attempts else {
-			Const.log("event=remote.connect.giving_up attempts=\(attempt + 1)", warning: true)
-			return
-		}
-
-		let delay = min(ServerDelegate.remote_retry_base_delay * pow(2.0, Double(attempt)), ServerDelegate.remote_retry_max_delay)
+		let next = min(attempt, ServerDelegate.remote_retry_max_attempts)
+        let delay = min(ServerDelegate.remote_retry_base_delay * pow(2.0, Double(next)), ServerDelegate.remote_retry_max_delay)
 		Const.log("event=remote.connect.retry_scheduled attempt=\(attempt + 1) delay_s=\(Int(delay))")
 
 		DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
@@ -452,7 +448,7 @@ class ServerDelegate {
 				case .Connected, .Connecting, .Reconnecting:
 					Const.log("event=remote.connect.retry_skipped state=\(self.starscream.socket_state)")
 				default:
-					self.connectRemote(attempt: attempt + 1)
+					self.connectRemote(attempt: next + 1)
 			}
 		}
 	}
@@ -2107,7 +2103,15 @@ class ServerDelegate {
 			return SendOutcome(code: 400, reason: nil, service: nil, from: nil)
 		}
 
-		let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files) ?? [AnyHashable: Any]()
+		#if os(iOS)
+        let reply = params["reply_to_guid"] as? String
+        if let guid = reply, UUID(uuidString: guid) == nil || !address.hasPrefix("chat") || !files.isEmpty {
+            return SendOutcome(code: 400, reason: "invalid_reply", service: nil, from: nil)
+        }
+        let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files, replyTo: reply) ?? [AnyHashable: Any]()
+        #else
+        let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files) ?? [AnyHashable: Any]()
+        #endif
 		let ok = result["ok"] as? Bool ?? false
 		let outcome = SendOutcome(
 			code: ok ? 200 : 503,

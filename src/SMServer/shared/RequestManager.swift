@@ -1,5 +1,41 @@
 import Foundation
 
+// Remote operations are scoped locally, independent of what a relay requests.
+enum RemoteGroup {
+    static func validID(_ s: String) -> Bool {
+        s.range(of: #"^chat[0-9]{16,20}$"#, options: .regularExpression) != nil
+    }
+    static var selected: String? {
+        guard let id = UserDefaults.standard.string(forKey: "remoteAllowedGroupV2"), validID(id) else { return nil }
+        return id
+    }
+    static func message(_ m: [String:Any], inGroup group: String) -> [String:Any]? {
+        guard m["chat_identifier"] as? String == group, m["is_group"] as? Bool == true,
+              m["imessage"] as? Bool == true, let mine = m["is_from_me"] as? Bool,
+              let guid = m["guid"] as? String, UUID(uuidString: guid) != nil,
+              let timestamp = m["date_unix"] as? Double, abs(Date().timeIntervalSince1970 - timestamp) < 120,
+              (m["item_type"] as? Int ?? 0)==0, (m["group_action_type"] as? Int ?? 0)==0,
+              (m["associated_message_type"] as? Int ?? 0)==0 else { return nil }
+        let files = m["attachments"] as? [[String:Any]] ?? []
+        let balloon = m["balloon_bundle_id"] as? String ?? ""
+        if !mine {
+            guard balloon.isEmpty, files.isEmpty, m["cache_has_attachments"] as? Bool != true,
+                let text = m["text"] as? String, !text.isEmpty, text.utf16.count <= 1050 else { return nil }
+        }
+        var result = m.filter { ["chat_identifier","guid","date_unix","is_group","imessage","is_from_me",
+             "text","thread_originator_guid","cache_has_attachments","date_edited","date_retracted"].contains($0.key) }
+        if !mine { result["id"] = m["id"] }
+        if !balloon.isEmpty { result["balloon_bundle_id"] = balloon }
+        if mine && !files.isEmpty {
+            result["attachments"] = files.map { a in
+                ["filename": ((a["filename"] as? String ?? "") as NSString).lastPathComponent,
+                 "mime_type": a["mime_type"] as? String ?? ""]
+            }
+        }
+        return result
+    }
+}
+
 class RequestManager {
 	var pending_sends: [String: SendMessageRequest] = [String: SendMessageRequest]()
 	let settings = Settings.shared()
@@ -7,7 +43,6 @@ class RequestManager {
 	static let sharedManager = RequestManager()
 
 	func handleString(_ str: String) {
-		Const.log("Decoding string \(str)")
 
 		guard let object = Const.jsonToDict(string: str) else {
 			return
@@ -15,8 +50,84 @@ class RequestManager {
 
 		let request = SocketMessage(object, incoming: true)
 
-		handleRequest(request)
+        handleGroupRequest(request)
 	}
+
+    private struct PendingPhoto {
+        let group, text, part, name: String
+        let created = Date()
+    }
+    private var pendingRemote = [String:PendingPhoto]()
+    private var submitted = [String:Date]()
+    func resetRemote() { pendingRemote.removeAll() }
+    private func handleGroupRequest(_ req: SocketMessage) {
+        guard let id = req.id, !id.isEmpty, id.count <= 80, let p = req.data as? [String:Any],
+              settings.run_remote, settings.remote_secure else { return }
+        if req.command == .Ping { handlePing(req); return }
+        guard let group = RemoteGroup.selected else { return }
+        switch req.command {
+        case .GetName:
+            guard p["conversation"] as? String == group else { return }
+            let details = chat_delegate.getChatDetails(group, include_pinned: false)
+            guard details["chat_identifier"] as? String == group, details["is_group"] as? Bool == true,
+                  let members = details["members"] as? [[String:String]], !members.isEmpty,
+                  group == RemoteGroup.selected else { return }
+            let ids = members.map { ["chat_identifier":$0["chat_identifier"] ?? ""] }
+            sendRequestResponse(req, data:["chat_identifier":group,"is_group":true,"members":ids,"group_protocol":2] as [String:Any])
+        case .GetMessages:
+            // A bounded read of recent outgoing echoes only. No address book or private history.
+            guard p["messages"] as? String == group, p["messages_from"] as? String == "1" else { return }
+            let rows = chat_delegate.loadMessages(num:group, num_items:10, offset:0, from:1)
+            let echoes = rows.compactMap { row -> [String:Any]? in
+                guard row["is_from_me"] as? Bool == true else { return nil }
+                return RemoteGroup.message(ServerDelegate.decorateMessage(row, chat:group), inGroup:group)
+            }
+            if group == RemoteGroup.selected { sendRequestResponse(req,data:echoes) }
+        case .SendMessage:
+            submitted = submitted.filter { Date().timeIntervalSince($0.value)<600 }
+            guard submitted[id] == nil, submitted.count < 500, p["chat"] as? String == group,
+                  let text = p["text"] as? String, !text.isEmpty, text.utf16.count <= 3800 else { return }
+            submitted[id] = Date()
+            if let files = p["attachments"] as? [[String:Any]], !files.isEmpty {
+                pendingRemote = pendingRemote.filter { Date().timeIntervalSince($0.value.created)<30 }
+                guard files.count == 1, files[0]["size"] as? Int == 1, pendingRemote.count < 4,
+                      let part = files[0]["id"] as? String, part.count <= 80,
+                      let name = files[0]["filename"] as? String,
+                      name.range(of: #"^[a-zA-Z0-9_-]{1,64}\.(jpg|png)$"#, options: .regularExpression) != nil else { return }
+                pendingRemote[id] = PendingPhoto(group:group,text:text,part:part,name:name)
+                return
+            }
+            var params = ["chat":group,"text":text]
+            if let target = p["reply_to_guid"] as? String {
+                guard UUID(uuidString:target) != nil else { return }
+                params["reply_to_guid"] = target
+            }
+            let outcome = ServerDelegate.sendText(params:params,new_files:[])
+            // These explicit failures occur before dispatch. Never retry an uncertain send.
+            if params["reply_to_guid"] != nil,
+               ["thread_unavailable","thread_failed"].contains(outcome.reason ?? ""),
+               group == RemoteGroup.selected, let fallback = p["fallback_text"] as? String,
+               !fallback.isEmpty, fallback.utf16.count <= 3800 {
+                _ = ServerDelegate.sendText(params:["chat":group,"text":fallback],new_files:[])
+            }
+        case .AttachmentData:
+            guard let key = p["message_id"] as? String, let job = pendingRemote.removeValue(forKey:key),
+                  job.group == group, Date().timeIntervalSince(job.created)<30, p["index"] as? Int == 0,
+                  p["attachment_id"] as? String == job.part, let raw = p["data"] as? String,
+                  raw.utf8.count <= 2666668, let data = Data(base64Encoded:raw), data.count <= 2000000,
+                  job.name.hasSuffix(".jpg") ? data.starts(with:[0xff,0xd8,0xff]) : data.starts(with:[137,80,78,71,13,10,26,10]) else { return }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            do {
+                try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true,attributes:nil)
+                defer { try? FileManager.default.removeItem(at:dir) }
+                let file = dir.appendingPathComponent(job.name)
+                try data.write(to:file,options:.atomic)
+                guard group == RemoteGroup.selected else { return }
+                _ = ServerDelegate.sendText(params:["chat":group,"text":job.text],new_files:[file.path])
+            } catch { return }
+        default: return
+        }
+    }
 
 	func handleRequest(_ msg: SocketMessage) {
 		DispatchQueue.main.async {
