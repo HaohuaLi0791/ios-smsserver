@@ -41,7 +41,7 @@ static NSString *const SMSIDStatusService = @"com.apple.madrid";
 static NSString *const SMSIDStatusListener = @"SMServer-IDStatusQuery";
 static unsigned long long const SMSModernCapabilities = 4485895ULL;
 static unsigned int const SMSLegacyCapabilities = 17159;
-static NSString *const SMSTweakVersion = @"0.9.3";
+static NSString *const SMSTweakVersion = @"0.9.3+group1";
 static BOOL SMSInSpringBoard = NO;
 
 static id SMSRunOnMain(NSString *label, id (^block)(void)) {
@@ -407,7 +407,8 @@ static dispatch_queue_t SMSIDStatusQueue(void) {
 static IMChat *SMSExistingIMessageChat(NSString *address) {
 	IMChatRegistry *registry = [%c(IMChatRegistry) sharedInstance];
 	if ([registry respondsToSelector:@selector(existingChatWithGUID:)]) {
-		IMChat *chat = [registry existingChatWithGUID:[@"iMessage;-;" stringByAppendingString:address]];
+		NSString *prefix = SMSAddressNeedsIMessage(address) ? @"iMessage;+;" : @"iMessage;-;";
+		IMChat *chat = [registry existingChatWithGUID:[prefix stringByAppendingString:address]];
 		if (chat && [SMSAccountService([chat account]) isEqualToString:@"iMessage"]) return chat;
 	}
 	if (![registry respondsToSelector:@selector(allExistingChats)]) return nil;
@@ -819,7 +820,20 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 				return SMSSendResult(NO, @"sender_unavailable", nil, nil);
 			}
 		}
-		IMChat *found = SMSChatForAddress(address, YES, sender);
+		// Group identifiers can name both SMS and iMessage conversations.
+		// Never let a cached SMS sibling or an implicit service decide the route.
+		BOOL groupOnly = [address hasPrefix:@"chat"] && ![address containsString:@"@"];
+		IMChat *found = SMSChatForAddress(address, !groupOnly, sender);
+		if (groupOnly) {
+			if (!SMSAddressNeedsIMessage(address)) return SMSSendResult(NO, @"invalid_group", nil, nil);
+			if (!found || ![SMSAccountService([found account]) isEqualToString:@"iMessage"]) {
+				found = SMSExistingIMessageChat(address);
+			}
+			if (!found || ![[found chatIdentifier] isEqualToString:address] ||
+			    ![SMSAccountService([found account]) isEqualToString:@"iMessage"] || [sender[@"sms"] boolValue]) {
+				return SMSSendResult(NO, @"imessage_group_unavailable", nil, nil);
+			}
+		}
 		if (!found && SMSAddressNeedsIMessage(address)) reason = @"chat_not_found";
 		IMChat *chat = found ? SMSSendableChat(found, address, &reason) : nil;
 		if (!chat) {
@@ -871,7 +885,14 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 			}
 			Class serviceClass = %c(IMServiceImpl);
 			id smsService = [serviceClass respondsToSelector:@selector(smsService)] ? [serviceClass smsService] : nil;
-			if ([service isEqualToString:@"SMS"] && smsService && [conversation respondsToSelector:@selector(sendMessage:onService:newComposition:)]) {
+			if (groupOnly) {
+				id im = [serviceClass respondsToSelector:@selector(iMessageService)] ? [serviceClass iMessageService] : nil;
+				if (!im || ![conversation respondsToSelector:@selector(sendMessage:onService:newComposition:)] ||
+				    ![SMSAccountService([chat account]) isEqualToString:@"iMessage"]) {
+					return SMSSendResult(NO, @"imessage_service_unavailable", service, nil);
+				}
+				[conversation sendMessage:message onService:im newComposition:YES];
+			} else if ([service isEqualToString:@"SMS"] && smsService && [conversation respondsToSelector:@selector(sendMessage:onService:newComposition:)]) {
 				[conversation sendMessage:message onService:smsService newComposition:YES];
 			} else {
 				[conversation sendMessage:message newComposition:YES];
@@ -881,7 +902,7 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
 			if (attachments.count && !added) return SMSSendResult(NO, @"attachment_unreadable", service, sentFrom);
 			return SMSSendResult(YES, nil, service, sentFrom);
 		}
-		if (chat && !attachments.count) {
+		if (!groupOnly && chat && !attachments.count) {
 			Class messageClass = %c(IMMessage);
 			IMMessage *message = nil;
 			if ([messageClass respondsToSelector:@selector(instantMessageWithText:flags:threadIdentifier:)]) {
