@@ -868,6 +868,63 @@ final class ChatDelegate {
 		return jpgdata
 	}
 
+
+    // Optional fields vary across OS releases. Only inspect the exact newly offered
+    // incoming attachment. Never fall back to filenames, captions or archived objects.
+    final func remoteStickerDescription(_ row: Int, guid: String, group: String) -> String? {
+        guard row > 0, UUID(uuidString:guid) != nil, RemoteGroup.allowed(group) else { return nil }
+        var db = createConnection()
+        guard db != nil else { return nil }
+        defer { closeDatabase(&db) }
+        let schema = Set(selectFromSql(db:db,columns:["name"],table:"pragma_table_info('attachment')").compactMap{$0["name"]})
+        let labels = ["emoji_image_short_description","accessibility_label","accessibility_description","localized_description"]
+        let blobs = ["sticker_user_info","attribution_info"]
+        let fields = (labels + blobs).filter { schema.contains($0) }
+        guard !fields.isEmpty else { return nil }
+        let selected = fields.map { "CASE WHEN length(a.\($0)) <= 65536 THEN a.\($0) END" }.joined(separator:",")
+        let sql = "SELECT " + selected + " FROM attachment a JOIN message_attachment_join j ON j.attachment_id=a.ROWID JOIN message m ON j.message_id=m.ROWID JOIN chat_message_join x ON x.message_id=m.ROWID JOIN chat c ON x.chat_id=c.ROWID WHERE m.ROWID=? AND m.guid=? AND c.chat_identifier=? AND m.is_from_me=0 AND m.service='iMessage' LIMIT 2"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        let copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_int64(stmt,1,Int64(row)) == SQLITE_OK,
+              sqlite3_bind_text(stmt,2,(guid as NSString).utf8String,-1,copy) == SQLITE_OK,
+              sqlite3_bind_text(stmt,3,(group as NSString).utf8String,-1,copy) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        func label(_ value: Any?) -> String? {
+            guard let s = value as? String else { return nil }
+            let clean = s.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !clean.isEmpty, clean.utf8.count <= 512, clean.utf16.count <= 160,
+                  clean.rangeOfCharacter(from:.controlCharacters) == nil,
+                  !clean.hasPrefix("/"), !clean.contains("://"), !clean.contains("@"),
+                  !["sticker","image","attachment","贴纸","图片"].contains(clean.lowercased())
+                  else { return nil }
+            return clean
+        }
+        var value: String?
+        for (index,key) in fields.enumerated() {
+            let i = Int32(index)
+            let length = Int(sqlite3_column_bytes(stmt,i))
+            guard length > 0, length <= 65536 else { continue }
+            if labels.contains(key) {
+                if length <= 512, sqlite3_column_type(stmt,i) == SQLITE_TEXT,
+                   let p = sqlite3_column_text(stmt,i) {
+                    value = label(String(bytes:UnsafeBufferPointer(start:p,count:length),encoding:.utf8))
+                }
+            } else if sqlite3_column_type(stmt,i) == SQLITE_BLOB, let p = sqlite3_column_blob(stmt,i) {
+                let data = Data(bytes:p,count:length)
+                if let dict = (try? PropertyListSerialization.propertyList(from:data,options:[],format:nil)) as? [String:Any] {
+                    for k in ["localizedDescription","accessibilityLabel","accessibilityDescription","stickerAccessibilityLabel","stickerDescription","stickerLocalizedDescription"] {
+                        if let s = label(dict[k]) { value = s; break }
+                    }
+                }
+            }
+            if value != nil { break }
+        }
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return nil }
+        return value
+    }
+
 	final func getAttachmentFromMessage(mid: String) -> [[String:String]] {
 		/// This returns the file path for all attachments associated with a certain message with the message_id of `mid`
 

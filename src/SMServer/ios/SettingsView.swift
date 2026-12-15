@@ -485,6 +485,14 @@ struct SettingsView: View {
 private struct RemoteGroupPicker: View {
     @AppStorage("remoteAllowedGroupsV3") private var raw = ""
     @AppStorage("remoteMediaGroupsV4") private var media = ""
+    @AppStorage("remoteReactionGroupsV5") private var reactions = ""
+    private func reactionSelection(_ id: String) -> Binding<Bool> {
+        Binding(get: { chosen.contains(id) && RemoteGroup.selection(reactions).contains(id) }, set: { on in
+            var next = RemoteGroup.selection(reactions).intersection(chosen)
+            if on && chosen.contains(id) { next.insert(id) } else { next.remove(id) }
+            reactions = next.sorted().joined(separator:",")
+        })
+    }
     private func mediaSelection(_ id: String) -> Binding<Bool> {
         Binding(get: { chosen.contains(id) && RemoteGroup.selection(media).contains(id) }, set: { enabled in
             var next = RemoteGroup.selection(media).intersection(chosen)
@@ -505,6 +513,7 @@ private struct RemoteGroupPicker: View {
                 next.remove(id)
             }
             media = RemoteGroup.selection(media).intersection(next).sorted().joined(separator: ",")
+            reactions = RemoteGroup.selection(reactions).intersection(next).sorted().joined(separator:",")
             raw = next.sorted().joined(separator: ",")
         })
     }
@@ -515,12 +524,14 @@ private struct RemoteGroupPicker: View {
                 Toggle((labels[id] ?? "Saved group") + " · " + String(id.suffix(6)), isOn: selection(for: id))
                     .disabled(!chosen.contains(id) && chosen.count >= RemoteGroup.maxGroups)
                 if chosen.contains(id) {
+                    Toggle("Share new classic Tapbacks with remote server", isOn: reactionSelection(id))
+                        .font(.footnote)
                     Toggle("Share new photos, stickers and audio with remote server", isOn: mediaSelection(id))
                         .font(.footnote)
                 }
             }
             if !chosen.isEmpty {
-                Button("Block all groups", role: .destructive) { media = ""; raw = "" }
+                Button("Block all groups", role: .destructive) { reactions = ""; media = ""; raw = "" }
             }
             Button(loading ? "Loading…" : "Load recent groups on this device") {
                 loading = true

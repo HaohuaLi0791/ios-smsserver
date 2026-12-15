@@ -50,6 +50,7 @@ enum RemoteGroup {
 enum RemoteMedia {
     private struct Offer {
         let group, guid, kind, path: String
+        let stickerRow: Int?
         let created = Date()
     }
     private static var offers = [String:Offer]()
@@ -66,7 +67,42 @@ enum RemoteMedia {
         let raw = UserDefaults.standard.string(forKey:"remoteMediaGroupsV4") ?? ""
         return RemoteGroup.allowed(group) && RemoteGroup.selection(raw).contains(group)
     }
+
+    // Native reactions carry an association. Never forward their generated quote text.
+    private static func reaction(_ m: [String:Any], group: String, code: Int) -> [String:Any]? {
+        let selected = UserDefaults.standard.string(forKey:"remoteReactionGroupsV5") ?? ""
+        guard RemoteGroup.allowed(group), RemoteGroup.selection(selected).contains(group),
+              (2000...2005).contains(code) || (3000...3005).contains(code),
+              m["is_from_me"] as? Bool == false,
+              let actor = m["id"] as? String, !actor.isEmpty,
+              let association = m["associated_message_guid"] as? String,
+              association.utf8.count <= 48, let guid = m["guid"] as? String,
+              (m["date_edited"] as? Int ?? 0) == 0,
+              (m["date_retracted"] as? Int ?? 0) == 0 else { return nil }
+        var target = association
+        var part = 0
+        if association.hasPrefix("p:") {
+            let parts = association.dropFirst(2).split(separator:"/",omittingEmptySubsequences:false)
+            guard parts.count == 2, !parts[0].isEmpty, parts[0].count <= 4,
+                  parts[0].allSatisfy({ $0.isASCII && $0.isNumber }), let index = Int(parts[0]) else { return nil }
+            part = index
+            target = String(parts[1])
+        } else if association.hasPrefix("bp:") {
+            target = String(association.dropFirst(3))
+        }
+        guard UUID(uuidString:target) != nil, target.lowercased() != guid.lowercased() else { return nil }
+        var clean = m
+        clean["associated_message_type"] = 0
+        clean["text"] = " "
+        guard let safe = RemoteGroup.message(clean,inGroup:group) else { return nil }
+        var event = safe.filter { ["guid","id","date_unix","is_group","imessage","is_from_me","chat_identifier"].contains($0.key) }
+        event["text"] = ""
+        event["tapback"] = ["code":code,"target":target,"part":part] as [String:Any]
+        return event
+    }
     static func outgoing(_ m: [String:Any], group: String) -> [String:Any]? {
+        let code = m["associated_message_type"] as? Int ?? 0
+        if code != 0 && code != 1000 { return reaction(m,group:group,code:code) }
         if let text = RemoteGroup.message(m, inGroup:group) { return text }
         guard enabled(group), m["is_from_me"] as? Bool == false,
               let files = m["attachments"] as? [[String:Any]], files.count == 1,
@@ -75,7 +111,7 @@ enum RemoteMedia {
               let guid = m["guid"] as? String, let actor = m["id"] as? String, !actor.isEmpty,
               (m["date_edited"] as? Int ?? 0) == 0, (m["date_retracted"] as? Int ?? 0) == 0 else { return nil }
         let mime = (files[0]["mime_type"] as? String ?? "").lowercased()
-        let sticker = files[0]["is_sticker"] as? String == "1"
+        let sticker = code == 1000 || files[0]["is_sticker"] as? String == "1"
         let ext = (path as NSString).pathExtension.lowercased()
         let kind: String
         if ["jpg","jpeg","png","heic","heif","gif","webp"].contains(ext) && (mime.isEmpty || mime.hasPrefix("image/")) {
@@ -92,14 +128,16 @@ enum RemoteMedia {
         clean.removeValue(forKey:"balloon_bundle_id")
         clean["cache_has_attachments"] = false
         clean["associated_message_type"] = 0
-        let caption = (m["text"] as? String ?? "").replacingOccurrences(of:"\u{fffc}", with:"")
+        let caption = code == 1000 ? "" : (m["text"] as? String ?? "").replacingOccurrences(of:"\u{fffc}", with:"")
+        if code == 1000 { clean.removeValue(forKey:"thread_originator_guid") }
         clean["text"] = caption.isEmpty ? " " : caption
         guard var result = RemoteGroup.message(clean, inGroup:group) else { return nil }
         lock.lock(); defer { lock.unlock() }
         offers = offers.filter { Date().timeIntervalSince($0.value.created) < 100 }
         guard offers.count < 40 else { return nil }
         let ref = UUID().uuidString
-        offers[ref] = Offer(group:group,guid:guid,kind:kind,path:path)
+        let row = sticker ? (m["ROWID"] as? Int) : nil
+        offers[ref] = Offer(group:group,guid:guid,kind:kind,path:path,stickerRow:row)
         result["text"] = caption
         result["media_offer"] = ["kind":kind, "ref":ref]
         return result
@@ -135,6 +173,18 @@ enum RemoteMedia {
         lock.unlock()
         work.async {
             defer { lock.lock(); active -= 1; lock.unlock() }
+            if item.kind == "sticker", let row = item.stickerRow,
+               params["prefer_description"] as? Bool == true, enabled(group),
+               let label = ChatDelegate.shared().remoteStickerDescription(row,guid:guid,group:group) {
+                DispatchQueue.main.async {
+                    lock.lock(); let current = session == epoch; lock.unlock()
+                    guard current, enabled(group), Date().timeIntervalSince(item.created) < 100 else { return }
+                    let data: [String:Any] = ["chat_identifier":group,"ref":ref,"guid":guid,
+                        "kind":item.kind,"sticker_description":label]
+                    RequestManager.sharedManager.sendRequestResponse(req,data:data)
+                }
+                return
+            }
             var result: Data?
             for _ in 0..<4 {
                 if !enabled(group) { return }
