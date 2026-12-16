@@ -1275,6 +1275,10 @@ class ServerDelegate {
 			"tweak": tweakSummary(),
 			"remote": [
 				"enabled": settings.run_remote,
+				"link_revision": "net7.1",
+				"secure": settings.remote_secure,
+				"allow_off_wifi": settings.override_no_wifi,
+				"wifi_ipv4": Const.getWiFiAddress() != nil,
 				"address": settings.remote_addr,
 				"state": "\(starscream.socket_state)",
 				"error": ServerDelegate.orNull(last_remote_error),

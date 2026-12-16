@@ -49,9 +49,11 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
             endpoint == settings.remote_addr
     }
     private var networkAllowed: Bool {
-        if pathType == "offline" { return false }
+        // NWPathMonitor is a hint, not an authorization check. On startup it
+        // may report an unsatisfied path until an actual request is made.
         if settings.override_no_wifi { return true }
-        return pathType != "cellular" && Const.getWiFiAddress() != nil
+        if pathType == "cellular" { return false }
+        return pathType == "wifi" || Const.getWiFiAddress() != nil
     }
 
     // Socket state, deadlines and callbacks all run on main. No view owns a retry.
@@ -59,9 +61,14 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         DispatchQueue.main.async { [weak self, weak server] in
             guard let self = self, let server = server, server.did_start else { return }
             self.stop()
-            guard self.settings.run_remote, self.settings.remote_secure else { return }
-            self.enabled = true
+            guard self.settings.run_remote else { return }
             self.owner = server
+            guard self.settings.remote_secure else {
+                server.last_remote_error = "Enable Connect securely for remote access."
+                self.state(.Disconnected(false))
+                return
+            }
+            self.enabled = true
             self.endpoint = self.settings.remote_addr
             let path = NWPathMonitor()
             self.monitor = path
@@ -71,10 +78,17 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
                     (update.usesInterfaceType(.wifi) ? "wifi" : (update.usesInterfaceType(.cellular) ? "cellular" : "other"))
                 let old = self.pathType
                 self.pathType = type
-                if old != type && !old.isEmpty {
-                    self.resetTransport()
-                    self.failures = 0
-                    self.state(.Disconnected(true))
+                if old != type && type != "offline" {
+                    // A fresh route can wake a waiting retry. Only reset a
+                    // live transport on a confirmed change of interface.
+                    if !old.isEmpty && old != "offline" {
+                        self.resetTransport()
+                        self.state(.Disconnected(true))
+                    }
+                    if self.socket == nil && self.registration == nil {
+                        self.failures = 0
+                        self.deadline = 0
+                    }
                 }
                 self.checkConnection()
             }
@@ -84,6 +98,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
             clock.setEventHandler { [weak self] in self?.checkConnection() }
             self.timer = clock
             clock.resume()
+            self.checkConnection()
         }
     }
 
@@ -147,9 +162,11 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
     func checkConnection() {
         guard enabled else { return }
         guard permitted else { stop(); return }
-        guard !pathType.isEmpty, networkAllowed else {
-            if socket != nil || registration != nil {
-                resetTransport()
+        guard networkAllowed else {
+            if socket != nil || registration != nil { resetTransport() }
+            let reason = "Waiting for Wi-Fi. Check Allow operation off Wi-Fi."
+            if owner?.last_remote_error != reason {
+                owner?.last_remote_error = reason
                 state(.Disconnected(true))
             }
             return
@@ -190,12 +207,28 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         let token = generation
         // A relay restart may invalidate the old registration. Always obtain a
         // fresh ID. A cancelled connection must not close a newer host session.
-        let task = session.dataTask(with: addr) { [weak self] data, response, _ in
+        var request = URLRequest(url: addr)
+        request.allowsCellularAccess = settings.override_no_wifi
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self = self, self.generation == token, self.permitted else { return }
                 self.registration = nil
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                      let bytes = data, bytes.count > 0, bytes.count <= 128,
+                guard self.networkAllowed else { self.checkConnection(); return }
+                // Codes only. An error description may contain the authenticated URL.
+                if let failure = error as NSError? {
+                    if failure.domain == NSURLErrorDomain && failure.code == -1009 {
+                        self.recover("Network unavailable (-1009). Check wireless data for SMServer in iOS Settings.")
+                    } else {
+                        self.recover("Registration failed (\(failure.code)). Retrying.")
+                    }
+                    return
+                }
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    self.recover("Registration failed (HTTP \(code)). Retrying.")
+                    return
+                }
+                guard let bytes = data, bytes.count > 0, bytes.count <= 128,
                       let id = String(data:bytes,encoding:.utf8),
                       id.range(of:"^[a-zA-Z0-9_-]+$",options:.regularExpression) != nil,
                       let addr = self.url("connect",id:id) else {
@@ -205,6 +238,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
                 self.settings.remote_id = id
                 var req = URLRequest(url:addr)
                 req.timeoutInterval = 8
+                req.allowsCellularAccess = self.settings.override_no_wifi
                 let ws = WebSocket(request:req,certPinner:FoundationSecurity(allowSelfSigned:false))
                 self.socket = ws
                 ws.callbackQueue = .main
