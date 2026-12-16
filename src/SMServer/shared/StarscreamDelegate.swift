@@ -204,7 +204,35 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         state(.Disconnected(false))
     }
 
+    // Separate from registration, path selection and the existing uptime backoff.
+    // A TCP read can finish without a WebSocket close callback. Count sleep
+    // only for detecting a quiet, previously established connection.
+    private var linkActivity = Date()
+    private var linkChallenge: Data?
+    private(set) var linkChecks = 0
+    private(set) var linkTimeouts = 0
+
+    private func checkEstablishedLink(suspect: Bool = false) {
+        guard case .Connected = socket_state, let current = socket,
+              permitted, networkAllowed, linkChallenge == nil else { return }
+        let quiet = Date().timeIntervalSince(linkActivity)
+        guard suspect || quiet >= 55 || quiet < -1 else { return }
+        let nonce = Data(UUID().uuidString.utf8)
+        let token = generation
+        linkChallenge = nonce
+        linkChecks += 1
+        current.write(ping: nonce)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self = self, self.generation == token,
+                  self.linkChallenge == nonce, self.permitted,
+                  case .Connected = self.socket_state else { return }
+            self.linkTimeouts += 1
+            self.recover("Established link did not respond. Retrying.")
+        }
+    }
+
     private func resetTransport() {
+        linkChallenge = nil
         generation = UUID()
         registration?.cancel()
         registration = nil
@@ -252,7 +280,10 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         switch socket_state {
         case .Connected:
             if now - lastSignal > 95 { recover("No heartbeat. Retrying.") }
-            else if now - connectedAt >= 50 { failures = 0 }
+            else {
+                if now - connectedAt >= 50 { failures = 0 }
+                checkEstablishedLink()
+            }
         case .Connecting:
             if now >= deadline { recover("Handshake timed out. Retrying.") }
         default:
@@ -336,6 +367,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         switch event {
         case .connected(_):
             connectedAt = now
+            linkActivity = Date()
             lastSignal = now
             owner?.last_remote_error = nil
             state(.Connected)
@@ -344,9 +376,17 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         case .text(let string):
             guard case .Connected = socket_state else { return }
             lastSignal = now
+            linkActivity = Date()
             if !manage(string) && !handleGroupControl(string) { request_manager.handleString(string) }
-        case .ping(_), .pong(_):
+        case .ping(_):
             lastSignal = now
+            linkActivity = Date()
+        case .pong(let data):
+            lastSignal = now
+            linkActivity = Date()
+            if let nonce = linkChallenge, data == nonce { linkChallenge = nil }
+        case .viabilityChanged(false):
+            checkEstablishedLink(suspect: true)
         default: break
         }
     }
