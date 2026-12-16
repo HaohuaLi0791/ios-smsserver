@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PreferenceSpecifiers</key>
+	<array>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>Title</key>
+			<string>SMServer</string>
+			<key>FooterText</key>
+			<string>If Wireless Data is shown, choose the networks you want to allow. Return to SMServer to retry. This page cannot grant network access.</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSTitleValueSpecifier</string>
+			<key>Title</key>
+			<string>Network settings</string>
+			<key>Key</key>
+			<string>wirelessHelpV1</string>
+			<key>DefaultValue</key>
+			<string>Managed by iOS</string>
+		</dict>
+	</array>
+</dict>
+</plist>

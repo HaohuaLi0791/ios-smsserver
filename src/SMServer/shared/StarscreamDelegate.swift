@@ -1,5 +1,8 @@
 import Foundation
 import Network
+#if os(iOS)
+import CoreTelephony
+#endif
 import Starscream
 
 // Registration secrets must never follow a redirect to another endpoint.
@@ -29,6 +32,75 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
     }()
     private var monitor: NWPathMonitor?
     private var pathType = ""
+    private var lastWirelessCheck: TimeInterval = -100
+    #if os(iOS)
+    private var cellularPolicy: CTCellularData?
+    private var cellularLimited: Bool?
+    #endif
+
+    private func observeWirelessPolicy() {
+        #if os(iOS)
+        guard settings.override_no_wifi, cellularPolicy == nil else { return }
+        let policy = CTCellularData()
+        cellularPolicy = policy
+        policy.cellularDataRestrictionDidUpdateNotifier = { [weak self, weak policy] value in
+            DispatchQueue.main.async {
+                guard let self = self, let policy = policy, self.cellularPolicy === policy, self.permitted else { return }
+                let previous = self.cellularLimited
+                switch value {
+                case .restricted: self.cellularLimited = true
+                case .notRestricted: self.cellularLimited = false
+                default: self.cellularLimited = nil
+                }
+                if previous == true && self.cellularLimited == false {
+                    self.wirelessSettingsChanged()
+                }
+            }
+        }
+        #endif
+    }
+
+    private func wirelessError() -> String {
+        if let path = monitor?.currentPath, path.status == .unsatisfied {
+            switch path.unsatisfiedReason {
+            case .wifiDenied:
+                return "Wi-Fi denied by iOS (-1009). Review Wireless Data for SMServer in Settings."
+            case .cellularDenied:
+                return "Cellular denied by iOS (-1009). Check Settings or connect to Wi-Fi."
+            case .localNetworkDenied:
+                return "Local network denied by iOS (-1009). Check the server address and local network access."
+            default: break
+            }
+        }
+        #if os(iOS)
+        if cellularLimited == true && Const.getWiFiAddress() == nil {
+            return "Cellular data restricted (-1009). Review Settings or connect to Wi-Fi."
+        }
+        #endif
+        return "Network unavailable (-1009). Check wireless data for SMServer in iOS Settings."
+    }
+
+    // Preserve HTTP backoff, in-flight registrations, live sessions and manual Stop.
+    func wirelessSettingsChanged() {
+        guard owner?.last_remote_error?.contains("(-1009)") == true else { return }
+        _ = checkWirelessNow()
+    }
+
+    func checkWirelessNow() -> String {
+        guard permitted else { return "Start the server with secure remote access enabled first." }
+        guard registration == nil, socket == nil else { return "Remote connection active or in progress." }
+        guard networkAllowed else { return "Waiting for Wi-Fi. The app is set to Wi-Fi only." }
+        observeWirelessPolicy()
+        guard now - lastWirelessCheck >= 5 else { return "Check already requested. See Home for the result." }
+        if owner?.last_remote_error?.contains("(-1009)") == true {
+            lastWirelessCheck = now
+            deadline = 0
+        } else if deadline > now {
+            return "A retry is already scheduled. See Home for details."
+        }
+        checkConnection()
+        return "Check requested. See Home for the connection status."
+    }
     private var timer: DispatchSourceTimer?
     private var generation = UUID()
     private var endpoint = ""
@@ -70,6 +142,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
             }
             self.enabled = true
             self.endpoint = self.settings.remote_addr
+            self.observeWirelessPolicy()
             let path = NWPathMonitor()
             self.monitor = path
             path.pathUpdateHandler = { [weak self, weak path] update in
@@ -114,6 +187,11 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
 
     private func stop() {
         enabled = false
+        #if os(iOS)
+        cellularPolicy?.cellularDataRestrictionDidUpdateNotifier = nil
+        cellularPolicy = nil
+        cellularLimited = nil
+        #endif
         timer?.cancel()
         timer = nil
         monitor?.cancel()
@@ -217,7 +295,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
                 // Codes only. An error description may contain the authenticated URL.
                 if let failure = error as NSError? {
                     if failure.domain == NSURLErrorDomain && failure.code == -1009 {
-                        self.recover("Network unavailable (-1009). Check wireless data for SMServer in iOS Settings.")
+                        self.recover(self.wirelessError())
                     } else {
                         self.recover("Registration failed (\(failure.code)). Retrying.")
                     }

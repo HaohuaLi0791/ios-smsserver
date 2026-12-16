@@ -415,6 +415,10 @@ final class ServerController: ObservableObject {
 			self?.socketStateChanged(state)
 		})
 
+        observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.server.starscream.wirelessSettingsChanged()
+        })
+
 		observers.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
 			self?.refreshNetwork()
             self?.refreshStatus()

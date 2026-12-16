@@ -7,7 +7,8 @@ struct SettingsView: View {
 
 	@State private var revision: Int = 0
 	@State private var alert: AlertMessage? = nil
-	@State private var showToken: Bool = false
+    @State private var wirelessCheck = ""
+    @State private var showToken: Bool = false
 	@State private var copiedToken: Bool = false
 	@State private var showRegenerateConfirm: Bool = false
 	@State private var showResetConfirm: Bool = false
@@ -224,6 +225,16 @@ struct SettingsView: View {
                 Text("An authorized server can request a new secure connection while this app is online. Automatic recovery works independently.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
+                Button {
+                    wirelessCheck = StarscreamDelegate.sharedDelegate.checkWirelessNow()
+                } label: {
+                    Label("Check wireless access", systemImage: "wifi")
+                }
+                if !wirelessCheck.isEmpty {
+                    Text(wirelessCheck).font(.footnote).foregroundColor(.secondary)
+                }
+                Text("If iOS asks, choose the networks you permit. To review Wireless Data, open iOS Settings above. Return here to retry automatically. This check uses only your configured secure server.")
+                    .font(.footnote).foregroundColor(.secondary)
                 TrustedGroupSettings()
                 RemoteGroupPicker()
 				VStack(alignment: .leading, spacing: 6) {
