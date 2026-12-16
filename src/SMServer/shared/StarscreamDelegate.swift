@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Network
 #if os(iOS)
 import CoreTelephony
@@ -112,7 +113,35 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
     private var lastRequest: TimeInterval = -100
     private var pluginAt: TimeInterval = -100
     private var pluginOK = false
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    // Include device sleep in the age of the transport and retry deadlines.
+    private var now: TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000 }
+    private var resumeProbe: Data?
+    private var probeDue: TimeInterval = 0
+    private var lastResume: TimeInterval = -10
+    private var lastHealthCommand: TimeInterval = 0
+    var checkingRemote: Bool { resumeProbe != nil }
+
+    func verifyRemoteOnResume() {
+        guard permitted, networkAllowed else { return }
+        guard case .Connected = socket_state, let current = socket else {
+            checkConnection()
+            return
+        }
+        guard !checkingRemote, now - lastResume >= 5 else { return }
+        lastResume = now
+        let challenge = Data(UUID().uuidString.utf8)
+        resumeProbe = challenge
+        probeDue = now + 8
+        // Only change presentation. A real packet may arrive while the probe is pending.
+        NotificationCenter.default.post(name: Notification.Name(Const.ss_changed_notification),
+                                        object: SocketState.Reconnecting)
+        current.write(ping: challenge)
+        let token = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self = self, self.generation == token, self.resumeProbe == challenge else { return }
+            self.checkConnection()
+        }
+    }
     private var permitsReconnect: Bool {
         UserDefaults.standard.bool(forKey: "allowRemoteReconnectV6")
     }
@@ -151,6 +180,9 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
                     (update.usesInterfaceType(.wifi) ? "wifi" : (update.usesInterfaceType(.cellular) ? "cellular" : "other"))
                 let old = self.pathType
                 self.pathType = type
+                if old == "offline" && type != "offline" {
+                    self.verifyRemoteOnResume()
+                }
                 if old != type && type != "offline" {
                     // A fresh route can wake a waiting retry. Only reset a
                     // live transport on a confirmed change of interface.
@@ -205,6 +237,9 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
     }
 
     private func resetTransport() {
+        resumeProbe = nil
+        lastResume = -10
+        lastHealthCommand = 0
         generation = UUID()
         registration?.cancel()
         registration = nil
@@ -251,7 +286,11 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         }
         switch socket_state {
         case .Connected:
-            if now - lastSignal > 95 { recover("No heartbeat. Retrying.") }
+            if checkingRemote && now >= probeDue {
+                recover("Remote check timed out. Retrying.")
+            } else if now - lastSignal > 65 || now - lastHealthCommand > 80 {
+                recover("No recent server heartbeat. Retrying.")
+            }
             else if now - connectedAt >= 50 { failures = 0 }
         case .Connecting:
             if now >= deadline { recover("Handshake timed out. Retrying.") }
@@ -336,6 +375,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         switch event {
         case .connected(_):
             connectedAt = now
+            lastHealthCommand = now
             lastSignal = now
             owner?.last_remote_error = nil
             state(.Connected)
@@ -345,8 +385,14 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
             guard case .Connected = socket_state else { return }
             lastSignal = now
             if !manage(string) && !handleGroupControl(string) { request_manager.handleString(string) }
-        case .ping(_), .pong(_):
+        case .ping(_):
             lastSignal = now
+        case .pong(let data):
+            lastSignal = now
+            if let challenge = resumeProbe, data == challenge {
+                resumeProbe = nil
+                state(.Connected)
+            }
         default: break
         }
     }
@@ -360,6 +406,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
               let params = packet["params"] as? [String:Any],
               params.count == 1, params["health"] as? Int == 6 else { return false }
         if command == "ping" {
+            lastHealthCommand = now
             let plugin = now - pluginAt > 90 ? "unknown" : (pluginOK ? "connected" : "disconnected")
             let status: [String:Any] = ["health":6, "plugin":plugin, "canReconnect":permitsReconnect,"groupDiscovery":7,"autoGroups":TrustedGroups.enabled]
             sendData(data:["command":"pong","id":id,"data":status])

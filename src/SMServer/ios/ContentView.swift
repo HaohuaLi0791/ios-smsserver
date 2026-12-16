@@ -417,6 +417,7 @@ final class ServerController: ObservableObject {
 
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.server.starscream.wirelessSettingsChanged()
+            self?.server.starscream.verifyRemoteOnResume()
         })
 
 		observers.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -445,7 +446,7 @@ final class ServerController: ObservableObject {
 				socketStatusText = settings.remote_id == nil ? "Remote socket connected, but no remote id; restart to retry" : "Remote socket connected"
 				Const.log("event=ui.socket.connected has_remote_id=\(settings.remote_id != nil)")
 			case .Reconnecting:
-				socketStatusText = "Remote socket reconnecting…"
+				socketStatusText = server.starscream.checkingRemote ? "Checking remote connection…" : "Remote socket reconnecting…"
 			case .FailedConnect:
 				socketStatusText = "Remote socket failed to connect"
 				remoteId = nil

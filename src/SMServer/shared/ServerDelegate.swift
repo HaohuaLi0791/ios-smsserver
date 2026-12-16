@@ -1275,7 +1275,7 @@ class ServerDelegate {
 			"tweak": tweakSummary(),
 			"remote": [
 				"enabled": settings.run_remote,
-				"link_revision": "net7.2",
+				"link_revision": "net7.3",
 				"secure": settings.remote_secure,
 				"allow_off_wifi": settings.override_no_wifi,
 				"wifi_ipv4": Const.getWiFiAddress() != nil,
