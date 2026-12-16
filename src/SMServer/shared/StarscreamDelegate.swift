@@ -8,6 +8,17 @@ import Starscream
 
 // Registration secrets must never follow a redirect to another endpoint.
 private final class RegistrationGate: NSObject, URLSessionTaskDelegate {
+    let waiting: (URLSessionTask) -> Void
+
+    init(waiting: @escaping (URLSessionTask) -> Void) {
+        self.waiting = waiting
+        super.init()
+    }
+
+    func urlSession(_ session: URLSession, taskIsWaitingForConnectivity task: URLSessionTask) {
+        waiting(task)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
@@ -23,14 +34,41 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
     private var socket: WebSocket?
     private weak var owner: ServerDelegate?
     private var registration: URLSessionDataTask?
-    private lazy var session: URLSession = {
+    private var registrationSession: URLSession?
+    private var retryConnectivity = false
+    private var didWaitForConnectivity = false
+
+    // Make the first attempt immediately. If it failed offline, give the next
+    // attempt time to observe the user's network choice on a new session.
+    private func makeRegistrationSession(_ token: UUID, wait: Bool) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 12
+        cfg.timeoutIntervalForResource = wait ? 45 : 12
+        cfg.waitsForConnectivity = wait
+        cfg.allowsCellularAccess = settings.override_no_wifi
         cfg.httpShouldSetCookies = false
         cfg.urlCache = nil
-        return URLSession(configuration: cfg, delegate: RegistrationGate(), delegateQueue: .main)
-    }()
+        let gate = RegistrationGate { [weak self] task in
+            guard let self = self, self.generation == token, self.permitted,
+                  self.registration === task, self.socket == nil else { return }
+            self.didWaitForConnectivity = true
+            self.owner?.last_remote_error = self.waitingMessage()
+            self.state(.Connecting)
+        }
+        return URLSession(configuration: cfg, delegate: gate, delegateQueue: .main)
+    }
+
+    private func waitingMessage() -> String {
+        if let path = monitor?.currentPath, path.status == .unsatisfied {
+            switch path.unsatisfiedReason {
+            case .wifiDenied: return "iOS denies Wi-Fi access. Waiting for permission."
+            case .cellularDenied: return "Cellular access denied. Waiting for Wi-Fi."
+            case .localNetworkDenied: return "Local network access denied. Check the server address."
+            default: break
+            }
+        }
+        return "Waiting for a usable network. Registration will resume automatically."
+    }
     private var monitor: NWPathMonitor?
     private var pathType = ""
     private var lastWirelessCheck: TimeInterval = -100
@@ -89,6 +127,9 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
 
     func checkWirelessNow() -> String {
         guard permitted else { return "Start the server with secure remote access enabled first." }
+        if registration != nil && didWaitForConnectivity {
+            return waitingMessage()
+        }
         guard registration == nil, socket == nil else { return "Remote connection active or in progress." }
         guard networkAllowed else { return "Waiting for Wi-Fi. The app is set to Wi-Fi only." }
         observeWirelessPolicy()
@@ -219,6 +260,8 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
 
     private func stop() {
         enabled = false
+        retryConnectivity = false
+        lastWirelessCheck = -100
         #if os(iOS)
         cellularPolicy?.cellularDataRestrictionDidUpdateNotifier = nil
         cellularPolicy = nil
@@ -243,6 +286,9 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         generation = UUID()
         registration?.cancel()
         registration = nil
+        registrationSession?.invalidateAndCancel()
+        registrationSession = nil
+        didWaitForConnectivity = false
         socket?.delegate = nil
         socket?.disconnect()
         socket = nil
@@ -260,7 +306,8 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
     private func recover(_ reason: String) {
         resetTransport()
         guard permitted else { stop(); return }
-        let delay = min(120.0, 5.0 * pow(2.0, Double(min(failures, 5))))
+        let ceiling = retryConnectivity ? 30.0 : 120.0
+        let delay = min(ceiling, 5.0 * pow(2.0, Double(min(failures, 5))))
         failures = min(20, failures + 1)
         owner?.last_remote_error = reason
         deadline = now + delay
@@ -293,7 +340,13 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
             }
             else if now - connectedAt >= 50 { failures = 0 }
         case .Connecting:
-            if now >= deadline { recover("Handshake timed out. Retrying.") }
+            if now >= deadline {
+                if registration != nil {
+                    recover("Registration timed out. Retrying.")
+                } else {
+                    recover("Handshake timed out. Retrying.")
+                }
+            }
         default:
             if now >= deadline { register() }
         }
@@ -319,9 +372,14 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
     private func register() {
         guard registration == nil, socket == nil, permitted else { return }
         guard let addr = url("register") else { recover("Check remote address."); return }
-        state(.Connecting)
-        deadline = now + 14
+        let wait = retryConnectivity
         let token = generation
+        let session = makeRegistrationSession(token, wait: wait)
+        registrationSession = session
+        didWaitForConnectivity = false
+        owner?.last_remote_error = nil
+        state(.Connecting)
+        deadline = now + (wait ? 50 : 14)
         // A relay restart may invalidate the old registration. Always obtain a
         // fresh ID. A cancelled connection must not close a newer host session.
         var request = URLRequest(url: addr)
@@ -329,12 +387,21 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
         let task = session.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self = self, self.generation == token, self.permitted else { return }
+                let waited = self.didWaitForConnectivity
                 self.registration = nil
+                self.registrationSession?.finishTasksAndInvalidate()
+                self.registrationSession = nil
+                self.didWaitForConnectivity = false
                 guard self.networkAllowed else { self.checkConnection(); return }
+                self.retryConnectivity = false
                 // Codes only. An error description may contain the authenticated URL.
                 if let failure = error as NSError? {
                     if failure.domain == NSURLErrorDomain && failure.code == -1009 {
+                        self.retryConnectivity = true
                         self.recover(self.wirelessError())
+                    } else if waited && failure.domain == NSURLErrorDomain && failure.code == NSURLErrorTimedOut {
+                        self.retryConnectivity = true
+                        self.recover("Network wait expired. Retrying.")
                     } else {
                         self.recover("Registration failed (\(failure.code)). Retrying.")
                     }
@@ -352,6 +419,7 @@ class StarscreamDelegate: NSObject, WebSocketDelegate {
                     self.recover("Registration failed. Retrying.")
                     return
                 }
+                self.owner?.last_remote_error = nil
                 self.settings.remote_id = id
                 var req = URLRequest(url:addr)
                 req.timeoutInterval = 8
