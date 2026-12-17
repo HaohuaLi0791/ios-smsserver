@@ -9,7 +9,17 @@ enum GroupDirectory {
         UserDefaults.standard.bool(forKey: "useGroupDirectoryV8")
     }
     private static let lock = NSLock()
-    private static var current: (String, Set<String>, Set<String>, Set<String>)?
+    struct Limits {
+        var text = 1050
+        var age = 120
+        var members = 32
+    }
+    private static var current: (String, Set<String>, Set<String>, Set<String>, Bool, Limits)?
+    static var limits: Limits {
+        guard enabled else { return Limits() }
+        lock.lock(); defer { lock.unlock() }
+        return current?.5 ?? Limits()
+    }
     static func clear() {
         lock.lock(); current = nil; lock.unlock()
     }
@@ -24,14 +34,22 @@ enum GroupDirectory {
         guard Set(values).count == values.count,
               ([salt] + values).allSatisfy({ s in s.utf8.count == 64 && s.allSatisfy { "0123456789abcdef".contains($0) } }) else { return false }
         lock.lock()
-        current = (salt, Set(staff), Set(quiet), Set(removed))
+        // The relay only enables this after it can bind each sender separately.
+        let multiple = (p["memberScope"] as? String) == "per-member-v1"
+        var rules = Limits()
+        if let v = p["limits"] as? [String:Any], (v["schema"] as? String) == "bounded-v1" {
+            if let n = v["textUTF16"] as? Int, (1...6000).contains(n) { rules.text = n }
+            if let n = v["ageSeconds"] as? Int, (30...300).contains(n) { rules.age = n }
+            if let n = v["members"] as? Int, (2...128).contains(n) { rules.members = n }
+        }
+        current = (salt, Set(staff), Set(quiet), Set(removed), multiple, rules)
         lock.unlock()
         return true
     }
     static func permits(_ ids: Set<String>, local: Set<String>) -> Bool {
         if !enabled { return !ids.isDisjoint(with: local) && ids.subtracting(local).count == 1 }
         lock.lock(); let table = current; lock.unlock()
-        guard let (salt, staff, quiet, removed) = table else { return false }
+        guard let (salt, staff, quiet, removed, multiple, limits) = table, ids.count <= limits.members else { return false }
         var hosts = 0, clients = 0, observers = 0
         for id in ids {
             let bytes = Data((salt + "|" + id).utf8)
@@ -41,7 +59,9 @@ enum GroupDirectory {
             else if local.contains(id) || staff.contains(key) { hosts += 1 }
             else { clients += 1 }
         }
-        return hosts > 0 && (clients == 1 || (clients == 0 && observers == 1))
+        guard hosts > 0 else { return false }
+        if multiple && clients > 0 { return true }
+        return clients == 1 || (clients == 0 && observers == 1)
     }
 }
 
@@ -71,14 +91,14 @@ enum RemoteGroup {
         guard m["chat_identifier"] as? String == group, m["is_group"] as? Bool == true,
               m["imessage"] as? Bool == true, let mine = m["is_from_me"] as? Bool,
               let guid = m["guid"] as? String, UUID(uuidString: guid) != nil,
-              let timestamp = m["date_unix"] as? Double, abs(Date().timeIntervalSince1970 - timestamp) < 120,
+              let timestamp = m["date_unix"] as? Double, abs(Date().timeIntervalSince1970 - timestamp) < TimeInterval(GroupDirectory.limits.age),
               (m["item_type"] as? Int ?? 0)==0, (m["group_action_type"] as? Int ?? 0)==0,
               (m["associated_message_type"] as? Int ?? 0)==0 else { return nil }
         let files = m["attachments"] as? [[String:Any]] ?? []
         let balloon = m["balloon_bundle_id"] as? String ?? ""
         if !mine {
             guard balloon.isEmpty, files.isEmpty, m["cache_has_attachments"] as? Bool != true,
-                let text = m["text"] as? String, !text.isEmpty, text.utf16.count <= 1050 else { return nil }
+                let text = m["text"] as? String, !text.isEmpty, text.utf16.count <= GroupDirectory.limits.text else { return nil }
         }
         var result = m.filter { ["chat_identifier","guid","date_unix","is_group","imessage","is_from_me",
              "text","thread_originator_guid","cache_has_attachments","date_edited","date_retracted"].contains($0.key) }
@@ -129,7 +149,7 @@ enum TrustedGroups {
         guard !rows.isEmpty, rows.count <= 128, Set(rows.compactMap { $0["c.ROWID"] }).count == 1 else { return nil }
         let ids = rows.compactMap { row in row["h.id"].flatMap { address($0) } }
         let unique = Set(ids)
-        guard ids.count == rows.count, unique.count >= 2, unique.count <= 32,
+        guard ids.count == rows.count, unique.count >= 2, unique.count <= GroupDirectory.limits.members,
               !requireTrust || GroupDirectory.permits(unique,local:local) else { return nil }
         return unique.sorted()
     }

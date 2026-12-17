@@ -404,7 +404,31 @@ private struct Invitation {
             ServerDelegate.sender.sendTyping(false, forChat:group)
         }
     }
+    // Recheck all remembered groups gradually. Keep slots available for live events.
+    private var restoreToken = UUID()
+    private var restoreList = [String]()
+    private func beginRestore() {
+        restoreToken = UUID()
+        restoreList = remembered.sorted(by: >)
+        nextRestore(restoreToken)
+    }
+    private func nextRestore(_ token: UUID) {
+        guard restoreToken == token, offeredSession, permitted, TrustedGroups.enabled,
+              case .Connected = socket_state, !restoreList.isEmpty else { return }
+        if invitations.count < 4, let group = restoreList.popLast(),
+           !RemoteGroup.manual(group), invitations[group] == nil,
+           let ids = TrustedGroups.roster(group), !TrustedGroups.valid(group,ids) {
+            offerGroup(group,ids:ids,events:[])
+        }
+        if !restoreList.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.25) { [weak self] in
+                self?.nextRestore(token)
+            }
+        }
+    }
     private func clearGroups() {
+        restoreToken = UUID()
+        restoreList.removeAll()
         for group in Array(typing.keys) { stopTyping(group) }
         invitations.removeAll()
         offeredSession = false
@@ -424,27 +448,27 @@ private struct Invitation {
             let accepted = GroupDirectory.replace(params)
             TrustedGroups.reset()
             sendData(data:["command":"group-directory-ack","data":["version":8,"revision":revision,
-                "accepted":accepted,"enabled":GroupDirectory.enabled] as [String:Any]])
+                "accepted":accepted,"enabled":GroupDirectory.enabled,
+                "memberScope":(accepted && GroupDirectory.enabled && (params["memberScope"] as? String) == "per-member-v1") ? "per-member-v1" : "single",
+                "textUTF16":GroupDirectory.limits.text, "ageSeconds":GroupDirectory.limits.age,
+                "members":GroupDirectory.limits.members] as [String:Any]])
             if accepted && GroupDirectory.enabled && TrustedGroups.enabled {
-                for group in remembered.sorted().prefix(16) where !RemoteGroup.manual(group) {
-                    guard let ids = TrustedGroups.roster(group) else { continue }
-                    offerGroup(group,ids:ids,events:[])
-                }
+                beginRestore()
             }
             return true
         }
         if command == "group-mode" {
+            restoreToken = UUID()
+            restoreList.removeAll()
+            invitations.removeAll()
             GroupDirectory.clear()
             TrustedGroups.reset()
             offeredSession = params["version"] as? Int == 7
             if offeredSession && permitted && params["directory"] as? Int == 8 {
-                sendData(data:["command":"group-directory-request","data":["version":8]])
+                sendData(data:["command":"group-directory-request","data":["version":8,"memberScope":"per-member-v1","limits":"bounded-v1"] as [String:Any]])
             }
             if offeredSession && TrustedGroups.enabled && !GroupDirectory.enabled {
-                for group in remembered where !RemoteGroup.manual(group) {
-                    guard let ids = TrustedGroups.roster(group) else { continue }
-                    offerGroup(group,ids:ids,events:[])
-                }
+                beginRestore()
             }
             return true
         }
@@ -452,10 +476,12 @@ private struct Invitation {
         if command == "group-accepted" {
             guard offeredSession, let offer = invitations[group], object["id"] as? String == offer.id else { return true }
             invitations.removeValue(forKey:group)
+            knownGroups.remove(group)
             guard params["allowed"] as? Bool == true, TrustedGroups.roster(group) == offer.roster else {
                 TrustedGroups.reset(group)
                 return true
             }
+            knownGroups.insert(group)
             TrustedGroups.allow(group,roster:offer.roster)
             let keep = remembered.union([group])
             if keep.count <= RemoteGroup.maxGroups {
@@ -534,7 +560,7 @@ private struct Invitation {
               ids.contains(address), (safe["date_edited"] as? Int ?? 0) == 0,
               (safe["date_retracted"] as? Int ?? 0) == 0 else { return }
         if var offer = invitations[group], offer.roster == ids {
-            if offer.events.count < 20 { offer.events.append(safe); invitations[group] = offer }
+            if offer.events.count < 64 { offer.events.append(safe); invitations[group] = offer }
             return
         }
         offerGroup(group,ids:ids,events:[safe])
@@ -546,7 +572,10 @@ private struct Invitation {
         invitations[group] = Invitation(id:id,roster:ids,events:events)
         sendData(data:["command":"group-offer","id":id,"data":["conversation":group,"version":7] as [String:Any]])
         DispatchQueue.main.asyncAfter(deadline:.now()+45) { [weak self] in
-            if self?.invitations[group]?.id == id { self?.invitations.removeValue(forKey:group) }
+            if self?.invitations[group]?.id == id {
+                self?.invitations.removeValue(forKey:group)
+                self?.knownGroups.remove(group)
+            }
         }
     }
 
