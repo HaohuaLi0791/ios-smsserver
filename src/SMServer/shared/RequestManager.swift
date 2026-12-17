@@ -1,12 +1,58 @@
 import Foundation
 import ImageIO
+import CryptoKit
+
+// In-memory index sent by the paired TLS relay. A local opt-in remains mandatory.
+// No account identifiers or chat content are sent to ask for the index.
+enum GroupDirectory {
+    static var enabled: Bool {
+        UserDefaults.standard.bool(forKey: "useGroupDirectoryV8")
+    }
+    private static let lock = NSLock()
+    private static var current: (String, Set<String>, Set<String>, Set<String>)?
+    static func clear() {
+        lock.lock(); current = nil; lock.unlock()
+    }
+    static func replace(_ p: [String:Any]) -> Bool {
+        clear()
+        guard let salt = p["salt"] as? String,
+              let staff = p["staff"] as? [String],
+              let quiet = p["quiet"] as? [String],
+              let removed = p["removed"] as? [String],
+              staff.count + quiet.count + removed.count <= 512 else { return false }
+        let values = staff + quiet + removed
+        guard Set(values).count == values.count,
+              ([salt] + values).allSatisfy({ s in s.utf8.count == 64 && s.allSatisfy { "0123456789abcdef".contains($0) } }) else { return false }
+        lock.lock()
+        current = (salt, Set(staff), Set(quiet), Set(removed))
+        lock.unlock()
+        return true
+    }
+    static func permits(_ ids: Set<String>, local: Set<String>) -> Bool {
+        if !enabled { return !ids.isDisjoint(with: local) && ids.subtracting(local).count == 1 }
+        lock.lock(); let table = current; lock.unlock()
+        guard let (salt, staff, quiet, removed) = table else { return false }
+        var hosts = 0, clients = 0, observers = 0
+        for id in ids {
+            let bytes = Data((salt + "|" + id).utf8)
+            let key = CryptoKit.SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            if removed.contains(key) { clients += 1 }
+            else if quiet.contains(key) { observers += 1 }
+            else if local.contains(id) || staff.contains(key) { hosts += 1 }
+            else { clients += 1 }
+        }
+        return hosts > 0 && (clients == 1 || (clients == 0 && observers == 1))
+    }
+}
+
+
 
 // Remote operations are scoped locally, independent of what a relay requests.
 enum RemoteGroup {
     static func validID(_ s: String) -> Bool {
         s.range(of: #"^chat[0-9]{16,20}$"#, options: .regularExpression) != nil
     }
-    static let maxGroups = 20
+    static let maxGroups = 512
     static func selection(_ raw: String) -> Set<String> {
         let entries = raw.split(separator: ",").map(String.init)
         guard entries.count <= maxGroups, entries.allSatisfy({ validID($0) }) else { return [] }
@@ -84,7 +130,7 @@ enum TrustedGroups {
         let ids = rows.compactMap { row in row["h.id"].flatMap { address($0) } }
         let unique = Set(ids)
         guard ids.count == rows.count, unique.count >= 2, unique.count <= 32,
-              !requireTrust || (!unique.isDisjoint(with:local) && unique.subtracting(local).count == 1) else { return nil }
+              !requireTrust || GroupDirectory.permits(unique,local:local) else { return nil }
         return unique.sorted()
     }
     // Only acknowledged rosters can receive content or remote actions.

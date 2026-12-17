@@ -586,6 +586,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 
 private struct TrustedGroupSettings: View {
     @AppStorage("autoGroupsV7") private var enabled = false
+    @AppStorage("useGroupDirectoryV8") private var syncDirectory = false
     @AppStorage("trustedAddressesV7") private var addresses = ""
     private var count: Int { TrustedGroups.parse(addresses).count }
     var body: some View {
@@ -603,7 +604,10 @@ private struct TrustedGroupSettings: View {
                 .disabled(enabled)
             Text(count == 0 ? "Enter a +country-code number or iMessage email. Separate entries with commas." : "Trusted addresses on this device: \(count)")
                 .font(.caption)
-            Text("Checks apply to selected groups too. Only groups with a trusted member and one other participant qualify. The server must also approve. New groups share text only. Disable before editing.")
+            Toggle("Use server roles", isOn: $syncDirectory)
+                .disabled(!enabled)
+                .onChange(of:syncDirectory) { _ in TrustedGroups.reset() }
+            Text("Applies to selected groups too. When enabled, the connected server can authorize additional hosts and identify silent members. Keep one local trusted host. New groups share text only. Disable automatic access before editing addresses.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }

@@ -409,16 +409,38 @@ private struct Invitation {
         invitations.removeAll()
         offeredSession = false
         knownGroups.removeAll()
+        GroupDirectory.clear()
         recent.removeAll()
         TrustedGroups.reset()
     }
     private func handleGroupControl(_ text: String) -> Bool {
-        guard text.utf8.count <= 1024, let object = Const.jsonToDict(string:text),
+        guard text.utf8.count <= 49152, let object = Const.jsonToDict(string:text),
               let command = object["command"] as? String,
               let params = object["params"] as? [String:Any] else { return false }
+        if command == "group-directory" {
+            guard permitted, offeredSession, case .Connected = socket_state,
+                  params["version"] as? Int == 8, let revision = params["revision"] as? String,
+                  revision.utf8.count == 32 else { return true }
+            let accepted = GroupDirectory.replace(params)
+            TrustedGroups.reset()
+            sendData(data:["command":"group-directory-ack","data":["version":8,"revision":revision,
+                "accepted":accepted,"enabled":GroupDirectory.enabled] as [String:Any]])
+            if accepted && GroupDirectory.enabled && TrustedGroups.enabled {
+                for group in remembered.sorted().prefix(16) where !RemoteGroup.manual(group) {
+                    guard let ids = TrustedGroups.roster(group) else { continue }
+                    offerGroup(group,ids:ids,events:[])
+                }
+            }
+            return true
+        }
         if command == "group-mode" {
+            GroupDirectory.clear()
+            TrustedGroups.reset()
             offeredSession = params["version"] as? Int == 7
-            if offeredSession && TrustedGroups.enabled {
+            if offeredSession && permitted && params["directory"] as? Int == 8 {
+                sendData(data:["command":"group-directory-request","data":["version":8]])
+            }
+            if offeredSession && TrustedGroups.enabled && !GroupDirectory.enabled {
                 for group in remembered where !RemoteGroup.manual(group) {
                     guard let ids = TrustedGroups.roster(group) else { continue }
                     offerGroup(group,ids:ids,events:[])
@@ -518,7 +540,7 @@ private struct Invitation {
         offerGroup(group,ids:ids,events:[safe])
     }
     private func offerGroup(_ group:String, ids:[String], events:[[String:Any]]) {
-        guard invitations.count < 20, knownGroups.contains(group) || knownGroups.count < 20 else { return }
+        guard invitations.count < 20, knownGroups.contains(group) || knownGroups.count < RemoteGroup.maxGroups else { return }
         let id = UUID().uuidString.lowercased()
         knownGroups.insert(group)
         invitations[group] = Invitation(id:id,roster:ids,events:events)
